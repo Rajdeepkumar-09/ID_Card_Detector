@@ -1,0 +1,231 @@
+"""Streamlit UI for ID card detection, OCR and form verification.
+
+Run:  venv-gpu\\Scripts\\streamlit run app.py
+"""
+
+import json
+
+import cv2
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from verification import (
+    BEST_MODEL_PATH, BLOOD_GROUPS, DOC_LABELS, FIELD_LABELS, FORM_FIELDS, INDIAN_STATES, VEHICLE_CLASSES,
+    IDCardVerifier,
+)
+
+st.set_page_config(page_title="ID card verification", page_icon=":material/badge:", layout="wide")
+
+DECISION_UI = {
+    "VERIFIED": (st.success, ":material/verified:", "Verified"),
+    "NEEDS_REVIEW": (st.warning, ":material/rate_review:", "Needs manual review"),
+    "REJECTED": (st.error, ":material/cancel:", "Rejected"),
+    "INVALID_INPUT": (st.error, ":material/edit_off:", "Invalid form input"),
+}
+STATUS_ICON = {"MATCH": "✅ MATCH", "PARTIAL": "🟠 PARTIAL", "LOW_CONFIDENCE": "🟠 LOW_CONFIDENCE",
+               "MISMATCH": "❌ MISMATCH", "INVALID_INPUT": "⛔ INVALID_INPUT", "NOT_FOUND": "⚪ NOT_FOUND"}
+
+PLACEHOLDERS = {
+    "name": "As printed on the card, e.g. Man Singh",
+    "father_name": "e.g. Sada Ram Bhardwaj",
+    "aadhaar_number": "12 digits, e.g. 4286 1942 4629",
+    "vid": "16 digits (optional)",
+    "pan_number": "e.g. ABCPE1234F",
+    "dl_number": "e.g. MH12 20110012345",
+    "dob": "DD/MM/YYYY",
+}
+MAX_CHARS = {"aadhaar_number": 14, "vid": 19, "pan_number": 10, "dl_number": 18, "dob": 10, "name": 100,
+             "father_name": 100}
+
+
+@st.cache_resource(show_spinner="Loading YOLOv8 model and EasyOCR...")
+def load_verifier(conf: float) -> IDCardVerifier:
+    return IDCardVerifier(BEST_MODEL_PATH, conf=conf)
+
+
+def form_input(field: str, doc: str):
+    key = f"{doc}_{field}"
+    label = FIELD_LABELS[field]
+    if field == "gender":
+        return st.selectbox(label, ["Male", "Female", "Transgender"], index=None, key=key,
+                            placeholder="Select gender")
+    if field == "blood_group":
+        return st.selectbox(label, sorted(BLOOD_GROUPS), index=None, key=key, placeholder="Select blood group")
+    if field == "state":
+        return st.selectbox(label, sorted(s.title() for s in INDIAN_STATES), index=None, key=key,
+                            placeholder="Select state")
+    if field == "vehicle_type":
+        picked = st.multiselect(label, sorted(VEHICLE_CLASSES), key=key, placeholder="Select vehicle classes")
+        return " ".join(picked)
+    if field == "address":
+        return st.text_area(label, key=key, placeholder="Full address including the 6-digit PIN code",
+                            height=100)
+    return st.text_input(label, key=key, placeholder=PLACEHOLDERS.get(field, ""),
+                         max_chars=MAX_CHARS.get(field))
+
+
+# ------------------------------------------------------------------ sidebar
+with st.sidebar:
+    st.header("Settings")
+    conf = st.slider("Detection confidence threshold", 0.10, 0.90, 0.35, 0.05)
+    show_rejected = st.toggle("Show rejected boxes", value=True)
+    auto_orient = st.toggle("Auto-fix orientation", value=True,
+                            help="Flatten perspective, straighten tilt and turn the card upright "
+                                 "(0/90/180/270) before reading it.")
+    st.caption("Model: `multi_class_final_small/weights/best.pt` (YOLOv8s, mAP50-95 0.763). "
+               "OCR: EasyOCR (English).")
+    with st.expander("Field rules"):
+        st.markdown(
+            "- **Name / father name**: letters A-Z / a-z and single spaces only, at least 2 letters\n"
+            "- **Aadhaar**: exactly 12 digits, cannot start with 0 or 1, must pass the Verhoeff checksum\n"
+            "- **VID**: exactly 16 digits\n"
+            "- **PAN**: 5 letters + 4 digits + 1 letter; 4th letter = holder type (P, C, H, F, A, T, B, L, J, G)\n"
+            "- **DL**: 2-letter state code + 2-digit RTO + 4-digit year + 7 digits (15 chars)\n"
+            "- **Date of birth**: real date, DD/MM/YYYY, not in the future, age ≤ 120 (≥ 16 for DL)\n"
+            "- **Address**: at least 10 letters/digits with a 6-digit PIN code\n"
+            "- **Blood group**: A±, B±, AB±, O±")
+
+# ------------------------------------------------------------------ main
+st.title("ID card verification")
+st.caption("Upload an Aadhaar, PAN or driving licence image, fill in the form, and compare the details "
+           "with what is printed on the card.")
+
+doc = st.segmented_control("Document type", list(DOC_LABELS), default="aadhaar",
+                           format_func=DOC_LABELS.get, key="doc_type")
+doc = doc or "aadhaar"
+
+left, right = st.columns([1, 1], gap="large")
+with left:
+    upload = st.file_uploader("Card image", type=["jpg", "jpeg", "png", "bmp", "webp"])
+    manual_rotation = st.segmented_control(
+        "Rotate before checking", [0, 90, 180, 270], default=0, key="manual_rotation",
+        format_func=lambda d: "None" if d == 0 else f"{d}° clockwise",
+        help="Manual fallback if the automatic orientation fix gets it wrong.") or 0
+    if upload is not None:
+        preview = cv2.imdecode(np.frombuffer(upload.getvalue(), np.uint8), cv2.IMREAD_COLOR)
+        if preview is None:
+            st.error("This file is not a readable image.")
+        else:
+            preview = IDCardVerifier._rot90(preview, manual_rotation)
+            st.image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB),
+                     caption="Uploaded image" + (f" (rotated {manual_rotation}°)" if manual_rotation else ""),
+                     alt="Uploaded ID card image")
+
+with right:
+    with st.form(f"form_{doc}"):
+        st.subheader(f"{DOC_LABELS[doc]} details")
+        values = {field: form_input(field, doc) for field in FORM_FIELDS[doc]}
+        submitted = st.form_submit_button("Verify", icon=":material/fact_check:", type="primary",
+                                          width="stretch")
+
+if submitted:
+    if upload is None:
+        st.warning("Upload a card image first.", icon=":material/upload:")
+    else:
+        form = {k: v for k, v in values.items() if v not in (None, "")}
+        verifier = load_verifier(conf)
+        with st.spinner("Detecting fields and reading text..."):
+            try:
+                report, img_used = verifier.process(upload.getvalue(), form or None, expected_doc_type=doc,
+                                                    auto_orient=auto_orient, manual_rotation=manual_rotation)
+            except ValueError as exc:
+                st.error(f"Could not read the image: {exc}")
+                st.stop()
+        st.session_state["result"] = {"report": report, "image": img_used, "name": upload.name}
+
+result = st.session_state.get("result")
+if not result:
+    st.stop()
+
+report, img_used = result["report"], result["image"]
+st.divider()
+
+# ------------------------------------------------------------------ decision banner
+ver = report.get("verification")
+if ver:
+    fn, icon, text = DECISION_UI[ver["decision"]]
+    fn("\n".join(f"- {i}" for i in ver["issues"]) or "All submitted fields match the card.",
+       title=f"{text} (match score {ver['match_score']:.0%})", icon=icon)
+else:
+    st.info("No form values were submitted, so only detection and OCR results are shown.",
+            icon=":material/info:")
+for w in report["warnings"]:
+    if w.startswith("Orientation auto-fixed"):
+        st.info(w, icon=":material/screen_rotation:")
+    else:
+        st.warning(w, icon=":material/warning:")
+
+with st.container(horizontal=True):
+    st.metric("Detected document", report["document"]["label"], border=True)
+    st.metric("Document confidence", f"{report['document']['confidence']:.0%}", border=True)
+    st.metric("Boxes detected", len(report["detections"]), border=True)
+    st.metric("Fields read", len(report["extracted_fields"]), border=True)
+    st.metric("Processing time", f"{report['processing_time_sec']:.1f} s", border=True)
+
+# ------------------------------------------------------------------ annotated image + tables
+view = report if show_rejected else dict(report, detections=[d for d in report["detections"]
+                                                              if not d.get("rejected_reason")])
+annotated = cv2.cvtColor(IDCardVerifier.annotate(img_used, view), cv2.COLOR_BGR2RGB)
+
+img_col, table_col = st.columns([1, 1], gap="large")
+with img_col:
+    st.subheader("Bounding boxes")
+    o = report["orientation"]
+    steps = [s for s in (
+        "perspective corrected" if o["perspective_corrected"] else "",
+        f"straightened {o['deskew_angle']:+.1f}°" if abs(o["deskew_angle"]) >= 1 else "",
+        f"rotated {o['rotation']}° clockwise" if o["rotation"] else "") if s]
+    if not o["auto"]:
+        st.caption("Automatic orientation fix is off.")
+    elif steps:
+        st.caption("Shown on the corrected image: " + ", ".join(steps) + ".")
+    if o["uncertain"] and o["auto"]:
+        st.info("The orientation could not be confirmed. If the boxes look wrong, pick a rotation under "
+                "**Rotate before checking** and press **Verify** again.", icon=":material/screen_rotation:")
+    st.image(annotated, caption="Green = match, orange = review, red = mismatch, grey = rejected box",
+             alt="ID card with detected field bounding boxes")
+    ok, png = cv2.imencode(".png", cv2.cvtColor(annotated, cv2.COLOR_RGB2BGR))
+    st.download_button("Download annotated image", png.tobytes(), "annotated.png", "image/png",
+                       icon=":material/image:", width="stretch")
+
+with table_col:
+    if ver:
+        st.subheader("Form vs card")
+        rows = [{"Field": r["label"], "Status": STATUS_ICON.get(r["status"], r["status"]),
+                 "You entered": r["user_value"], "On card (OCR)": r["extracted_value"],
+                 "Similarity": r["similarity"], "OCR conf": r["ocr_confidence"],
+                 "Notes": "; ".join(filter(None, [r["note"], *r["user_input_warnings"]]))}
+                for r in ver["fields"].values()]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, alt="Comparison of form values with card text",
+                     column_config={
+                         "Similarity": st.column_config.ProgressColumn(min_value=0, max_value=1, format="percent"),
+                         "OCR conf": st.column_config.NumberColumn(format="%.2f")})
+
+    st.subheader("Extracted fields")
+    ex_rows = [{"Field": FIELD_LABELS.get(f, f), "Value": e["value"], "Valid": e["valid"],
+                "Det. conf": e["detection_confidence"], "OCR conf": e["ocr_confidence"],
+                "Raw OCR": e["raw_text"], "Rule errors": "; ".join(e["errors"]),
+                "Corrections": "; ".join(e["corrections"])}
+               for f, e in report["extracted_fields"].items()]
+    if ex_rows:
+        st.dataframe(pd.DataFrame(ex_rows), hide_index=True, alt="Fields extracted from the card",
+                     column_config={"Det. conf": st.column_config.NumberColumn(format="%.2f"),
+                                    "OCR conf": st.column_config.NumberColumn(format="%.2f")})
+    else:
+        st.caption("No text fields could be read.")
+
+st.subheader("All detections")
+det_rows = [{"#": d["id"], "Class": d["class"], "Kind": d["kind"], "Confidence": d["confidence"],
+             "x1": d["bbox"][0], "y1": d["bbox"][1], "x2": d["bbox"][2], "y2": d["bbox"][3],
+             "Used": d["used"], "Rejected because": d.get("rejected_reason", "")}
+            for d in report["detections"]]
+st.dataframe(pd.DataFrame(det_rows), hide_index=True, alt="All YOLO detections with bounding boxes",
+             column_config={"Confidence": st.column_config.ProgressColumn(min_value=0, max_value=1,
+                                                                          format="%.2f")})
+
+st.subheader("JSON report")
+json_text = json.dumps(report, indent=2, ensure_ascii=False)
+st.download_button("Download JSON", json_text, f"{result['name'].rsplit('.', 1)[0]}_verification.json",
+                   "application/json", icon=":material/download:", type="primary")
+st.json(report, expanded=1)

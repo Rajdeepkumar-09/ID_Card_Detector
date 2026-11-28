@@ -1,4 +1,18 @@
-PyYAML
-opencv-python
-matplotlib
-ultralytics
+# Detection / training
+PyYAML>=6.0
+opencv-python>=4.10
+matplotlib>=3.8
+ultralytics>=8.4.84
+
+# OCR + verification (verification.py)
+# Note: easyocr also installs opencv-python-headless, which overwrites cv2. If cv2 breaks afterwards run:
+#   pip install --force-reinstall --no-deps opencv-python
+easyocr>=1.7.2
+numpy>=1.26
+
+# Web app (app.py)
+streamlit>=1.67
+pandas>=2.0
+
+# GPU: torch/torchvision come with ultralytics/easyocr as CPU builds by default.
+# For CUDA install them first, e.g.: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
