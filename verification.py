@@ -29,6 +29,8 @@ CLI
     python verification.py --image card.jpg --form '{"name": "Man Singh", "aadhaar_number": "4286 1942 4629"}'
     python verification.py --image card.jpg --form-file form.json --out result.json --annotated boxes.jpg
     python verification.py --image card.jpg --rotate 90 --no-auto-orient   (manual orientation)
+    python verification.py --image eaadhaar.pdf --pdf-password RAJD2004 --doc-type aadhaar --form-file form.json
+    (PDF: pages are rendered with pypdfium2, the best of the first pages is used, the text layer helps)
 """
 
 from __future__ import annotations
@@ -99,7 +101,49 @@ FORM_FIELDS = {
     "dl": ["name", "father_name", "dob", "dl_number", "address", "state", "blood_group", "vehicle_type"],
 }
 
+FORM_FIELDS["none"] = []  # "None / other card": nothing to fill in, only check that it is not an ID card
+
 ID_FIELD = {"aadhaar": "aadhaar_number", "pan": "pan_number", "dl": "dl_number"}
+
+# ---- Document type: decided from evidence that CHECKS OUT, never from the card-box class ----
+# The card-box class is often wrong (an e-Aadhaar letter was predicted as 'dl_card'), and on unfamiliar
+# layouts the field classes are wrong too (an enrolment number boxed as 'dl_no', "Authority" boxed as
+# 'state'). So a detected field only counts when its OCR text passes that field's rule.
+#
+# Points per document type:
+#   +3  ID number that passes its rule (Aadhaar checksum, PAN pattern, DL pattern + state code)  [strong]
+#   +2  a keyword printed on that document, from whole-page OCR                                [strong]
+#   +1  each other detected field whose OCR passes its rule
+#   +1  the model's card-box class agrees (support only, never enough on its own)
+#    0  a detected field whose OCR fails its rule (ignored)
+# A type is chosen when it has >= MIN_DOC_POINTS points including one strong item; otherwise the
+# image is "None / other card". Whole-page OCR only runs when the field boxes are not conclusive.
+MIN_DOC_POINTS = 4
+MIN_FIELD_CONF = 0.4          # YOLO confidence for a box to be read at all
+MIN_FIELD_OCR_CONF = 0.3      # OCR confidence for a non-ID field to earn a point
+ID_POINTS, KEYWORD_POINTS, CARD_BOX_POINTS = 3, 2, 1
+
+# Matched against the page text with everything except A-Z removed ("Income Tax" -> "INCOMETAX").
+DOC_KEYWORDS = {
+    "aadhaar": ["AADHAAR", "AADHAR", "UNIQUEIDENTIFICATION", "UIDAI", "ENROLMENTNO", "ENROLLMENTNO"],
+    "pan": ["INCOMETAXDEPARTMENT", "INCOMETAX", "PERMANENTACCOUNTNUMBER", "PERMANENTACCOUNT"],
+    "dl": ["DRIVINGLICENCE", "DRIVINGLICENSE", "TRANSPORTDEPARTMENT", "UNIONOFINDIADRIVING", "MCWG"],
+}
+# Other documents: when one of these is printed and no valid Aadhaar/PAN/DL number is found -> None.
+OTHER_DOC_KEYWORDS = {
+    "Voter ID": ["ELECTIONCOMMISSION", "ELECTORPHOTO", "ELECTORSPHOTO"],
+    "Passport": ["PASSPORT", "REPUBLICOFINDIA"],
+    "Ration card": ["RATIONCARD"],
+}
+PAGE_OCR_MAX_SIDE = 1600      # downscale bigger images before whole-page OCR (speed)
+
+
+def with_article(label: str) -> str:
+    return ("an " if label[:1].upper() in "AEIOU" else "a ") + label
+
+
+def with_article(label: str) -> str:
+    return ("an " if label[:1].upper() in "AEIOU" else "a ") + label
 
 FIELD_LABELS = {
     "name": "Name", "father_name": "Father / relation name", "dob": "Date of birth", "yob": "Year of birth",
@@ -108,7 +152,8 @@ FIELD_LABELS = {
     "blood_group": "Blood group", "vehicle_type": "Vehicle class", "issue_date": "Issue date",
 }
 
-DOC_LABELS = {"aadhaar": "Aadhaar card", "pan": "PAN card", "dl": "Driving licence"}
+DOC_LABELS = {"aadhaar": "Aadhaar card", "pan": "PAN card", "dl": "Driving licence",
+              "none": "None / other card"}
 
 # EasyOCR allow-lists used for an extra, constrained OCR pass.
 ALLOWLISTS = {
@@ -336,6 +381,143 @@ def normalize_address(text: str) -> str:
 def find_pincode(text: str):
     m = re.findall(r"(?<!\d)([1-9]\d{2}\s?\d{3})(?!\d)", text or "")
     return m[-1].replace(" ", "") if m else None
+
+
+def keyword_in(kw: str, letters: str) -> bool:
+    """Keyword search on A-Z-only text. Long keywords (>= 9 letters) may have a few OCR letter
+    substitutions ("INCQMETALDEPARTMEMT" -> INCOMETAXDEPARTMENT); short ones must match exactly."""
+    if kw in letters:
+        return True
+    n = len(kw)
+    if n < 9:
+        return False
+    allowed = n // 6
+    first = kw[:2]
+    for i in range(len(letters) - n + 1):
+        w = letters[i:i + n]
+        if w[:2] != first and w[-2:] != kw[-2:]:  # cheap pre-filter: one end must be right
+            continue
+        if sum(a != b for a, b in zip(w, kw)) <= allowed:
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------------------
+# PDF input (pypdfium2): each page is rendered to an image; a digital PDF's text layer
+# (e.g. a downloaded e-Aadhaar) is also used for keywords / ID numbers.
+# --------------------------------------------------------------------------------------
+PDF_RENDER_LONG_SIDE = 2000   # pixels for the longer side of a rendered digital (vector) page
+PDF_MAX_LONG_SIDE = 4000      # cap for scanned pages rendered at their picture's own resolution
+MAX_PDF_PAGES = 5             # pages checked; the best page is used
+
+
+class PdfPasswordError(ValueError):
+    """The PDF is encrypted and the password is missing or wrong."""
+
+
+def is_pdf(data) -> bool:
+    return isinstance(data, (bytes, bytearray)) and data[:1024].lstrip()[:5] == b"%PDF-"
+
+
+def trim_white_margins(img, thresh=245, pad=12):
+    """Cut plain white page margins around the content (PDF pages are mostly paper)."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    ys, xs = np.where(gray < thresh)
+    if len(xs) < 50:
+        return img
+    h, w = gray.shape
+    x1, x2 = max(0, xs.min() - pad), min(w, xs.max() + pad + 1)
+    y1, y2 = max(0, ys.min() - pad), min(h, ys.max() + pad + 1)
+    return img[y1:y2, x1:x2]
+
+
+def load_pdf_pages(data: bytes, password: str | None = None, max_pages: int = MAX_PDF_PAGES):
+    """Render PDF pages. Returns (pages, total_page_count); each page is
+    {"number", "image" (BGR), "text_lines", "width_pt", "height_pt"}."""
+    try:
+        import pypdfium2 as pdfium
+    except ImportError as exc:  # pragma: no cover
+        raise ValueError("PDF support needs the 'pypdfium2' package (pip install pypdfium2==4.30.0)") from exc
+    try:
+        doc = pdfium.PdfDocument(bytes(data), password=password or None)
+    except pdfium.PdfiumError as exc:
+        msg = str(exc).lower()
+        if "password" in msg:
+            raise PdfPasswordError(
+                "This PDF is password protected. " + ("The password is wrong. " if password else "") +
+                "For a downloaded e-Aadhaar the password is the first 4 letters of the name in CAPITALS "
+                "followed by the year of birth, e.g. RAJD2004.") from exc
+        raise ValueError(f"Could not open the PDF: {exc}") from exc
+    pages = []
+    try:
+        total = len(doc)
+        for i in range(min(total, max_pages)):
+            page = doc[i]
+            w_pt, h_pt = page.get_size()
+            scale, kind = PDF_RENDER_LONG_SIDE / max(w_pt, h_pt, 1), "vector"
+            # Scanned / photo page (one big picture): render it at the picture's own resolution.
+            # Enlarging a photo only adds blur and makes OCR worse.
+            try:
+                pics = []
+                for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE], max_depth=3):
+                    l, b, r, t = obj.get_pos()
+                    pw, ph = obj.get_size()
+                    pics.append(((r - l) * (t - b), pw / max(r - l, 1e-3)))
+                if pics:
+                    area, native = max(pics)
+                    if area >= 0.25 * w_pt * h_pt:
+                        scale = min(native, PDF_MAX_LONG_SIDE / max(w_pt, h_pt, 1))
+                        kind = "scanned"
+            except Exception:  # noqa: BLE001 - fall back to the default render size
+                pass
+            rgb = np.array(page.render(scale=scale).to_pil().convert("RGB"))
+            text = ""
+            try:
+                textpage = page.get_textpage()
+                text = textpage.get_text_bounded()
+                textpage.close()
+            except Exception:  # noqa: BLE001 - a broken text layer must not stop the image path
+                text = ""
+            page.close()
+            lines = [l.strip() for l in re.split(r"[\r\n]+", text) if l.strip()]
+            pages.append({"number": i + 1, "image": trim_white_margins(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)),
+                          "text_lines": lines, "width_pt": w_pt, "height_pt": h_pt, "kind": kind,
+                          "render_scale": round(scale, 3)})
+    finally:
+        doc.close()
+    if not pages:
+        raise ValueError("The PDF has no pages.")
+    return pages, total
+
+
+def find_page_ids(lines):
+    """Valid Aadhaar / PAN / DL numbers anywhere in whole-page OCR lines [(text, conf), ...].
+
+    Returns {field: [{"value", "count", "ocr_confidence"}]}, only values that pass the field rule.
+    A 16-digit VID or card number is not taken as an Aadhaar number (no digit may touch the match).
+    """
+    text = " ".join(t for t, _ in lines)
+    up = text.upper()
+    found = {}
+
+    def add(field, value, parts):
+        confs = [c for t, c in lines if any(p in t for p in parts)] or [0.5]
+        e = found.setdefault(field, {}).setdefault(value, {"value": value, "count": 0, "ocr_confidence": 0.0})
+        e["count"] += 1
+        e["ocr_confidence"] = max(e["ocr_confidence"], float(np.mean(confs)))
+
+    for m in re.finditer(r"(?<!\d)(?<!\d )(\d{4}) ?(\d{4}) ?(\d{4})(?! ?\d)", text):
+        v = "".join(m.groups())
+        if not rule_aadhaar(v):
+            add("aadhaar_number", v, m.groups())
+    for m in re.finditer(r"(?<![A-Z0-9])([A-Z]{5}\d{4}[A-Z])(?![A-Z0-9])", up):
+        if not rule_pan(m.group(1)):
+            add("pan_number", m.group(1), [m.group(1)])
+    for m in re.finditer(r"(?<![A-Z0-9])([A-Z]{2})[ -]?(\d{2})[ -]?(\d{4})[ -]?(\d{7})(?!\d)", up):
+        v = "".join(m.groups())
+        if not rule_dl(v):
+            add("dl_number", v, [m.group(4)])
+    return {f: sorted(vals.values(), key=lambda e: -e["count"]) for f, vals in found.items()}
 
 
 # --------------------------------------------------------------------------------------
@@ -1161,21 +1343,88 @@ class IDCardVerifier:
         return img, self._predict(img), {"perspective_corrected": False, "deskew_angle": 0.0, "rotation": 0,
                                          "uncertain": False, "candidates": [], "disabled": True}
 
-    @staticmethod
-    def decide_doc_type(dets):
+    def page_text(self, img, extra_text="", text_lines=None):
+        """Whole-page OCR: keywords and valid ID numbers anywhere on the image (used for doc type and
+        for matching an ID number printed several times, e.g. on an e-Aadhaar letter).
+        extra_text: text already read from field boxes, also searched for keywords.
+        text_lines: the text layer of a digital PDF page (exact text, used next to the OCR)."""
+        t0 = datetime.now()
+        h, w = img.shape[:2]
+        s = min(1.0, PAGE_OCR_MAX_SIDE / max(h, w))
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        if s < 1:
+            gray = cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        lines = [(t, float(c)) for _, t, c in self.reader.readtext(gray, detail=1, batch_size=32) if c >= 0.2]
+        lines += [(t, 1.0) for t in (text_lines or [])]
+        letters = re.sub(r"[^A-Z]", "", (" ".join(t for t, _ in lines) + " " + extra_text).upper())
+        keywords = {t: [k for k in kws if keyword_in(k, letters)] for t, kws in DOC_KEYWORDS.items()}
+        other = {name: [k for k in kws if keyword_in(k, letters)] for name, kws in OTHER_DOC_KEYWORDS.items()}
+        return {"ran": True, "seconds": (datetime.now() - t0).total_seconds(), "lines": len(lines),
+                "pdf_text_lines": len(text_lines or []),
+                "keywords": {t: k for t, k in keywords.items() if k},
+                "other_documents": {n: k for n, k in other.items() if k},
+                "ids": find_page_ids(lines)}
+
+    def decide_doc_type(self, dets, class_reads, img, force_page=False, text_lines=None):
+        """Decide Aadhaar / PAN / DL from evidence that checks out (see MIN_DOC_POINTS above).
+
+        class_reads: {yolo class: best OCR read of that class}.
+        Returns (doc_type or None, confidence, card_box, evidence, cards, page).
+        """
         cards = sorted([d for d in dets if d["class"] in CARD_CLASSES], key=lambda d: -d["confidence"])
-        votes = {}
-        for d in dets:
-            t = CLASS_VOTES.get(d["class"])
-            if t:
-                votes[t] = votes.get(t, 0) + d["confidence"]
-        if cards:
-            card = cards[0]
-            return CARD_CLASSES[card["class"]], card["confidence"], card, votes, cards
-        if votes:
-            t = max(votes, key=votes.get)
-            return t, min(0.99, votes[t] / 3), None, votes, cards
-        return None, 0.0, None, votes, cards
+        evidence = {t: {"points": 0, "id_number": None, "keywords": [], "valid_fields": [],
+                        "failed_fields": [], "card_box": False, "strong": False, "qualifies": False}
+                    for t in ID_FIELD}
+        for c, r in sorted(class_reads.items()):
+            f = CLASS_TO_FIELD[c]
+            for t, ev in evidence.items():
+                if f not in DOC_FIELDS[t]:
+                    continue
+                if f == ID_FIELD[t]:
+                    if r["valid"]:
+                        ev["id_number"] = {"value": r["value"], "source": f"'{c}' box"}
+                    else:
+                        ev["failed_fields"].append(c)
+                elif r["valid"] and r["ocr_confidence"] >= MIN_FIELD_OCR_CONF:
+                    ev["valid_fields"].append(c)
+                else:
+                    ev["failed_fields"].append(c)
+
+        # The card-box class is only supporting evidence (+1): it can never make a type qualify alone.
+        for c in cards:
+            if c["confidence"] >= 0.5:
+                evidence[CARD_CLASSES[c["class"]]]["card_box"] = True
+
+        def score():
+            for ev in evidence.values():
+                ev["strong"] = bool(ev["id_number"] or ev["keywords"])
+                ev["points"] = (ID_POINTS if ev["id_number"] else 0) + (KEYWORD_POINTS if ev["keywords"] else 0) \
+                    + len(ev["valid_fields"]) + (CARD_BOX_POINTS if ev.get("card_box") else 0)
+                ev["qualifies"] = ev["strong"] and ev["points"] >= MIN_DOC_POINTS
+            return [t for t, ev in evidence.items() if ev["qualifies"]]
+
+        ok = score()
+        page = {"ran": False}
+        # Fast path: exactly one type qualifies and its ID number was read from its own box.
+        if force_page or not (len(ok) == 1 and evidence[ok[0]]["id_number"]):
+            page = self.page_text(img, " ".join(r["raw_text"] for r in class_reads.values()), text_lines)
+            for t, ev in evidence.items():
+                ev["keywords"] = page["keywords"].get(t, [])
+                ids = page["ids"].get(ID_FIELD[t], [])
+                if not ev["id_number"] and len(ids) == 1:
+                    ev["id_number"] = {"value": ids[0]["value"], "source": "page text"}
+            ok = score()
+        if ok and page.get("other_documents"):
+            # e.g. a voter ID with "Election Commission" printed: keywords alone are not enough then
+            ok = [t for t in ok if evidence[t]["id_number"]]
+        if not ok:
+            return None, 0.0, None, evidence, cards, page
+        ok.sort(key=lambda t: (-evidence[t]["points"], not evidence[t]["id_number"]))
+        doc_type = ok[0]
+        conf = min(0.99, evidence[doc_type]["points"] / 6)
+        # The card box is used only as a geometric frame, and only when its class agrees.
+        same = [c for c in cards if CARD_CLASSES[c["class"]] == doc_type]
+        return doc_type, conf, (same[0] if same else None), evidence, cards, page
 
     @staticmethod
     def _inside_fraction(box, card):
@@ -1193,7 +1442,7 @@ class IDCardVerifier:
         H, W = img_shape[:2]
         field = CLASS_TO_FIELD.get(det["class"])
         if doc_type and field and field not in DOC_FIELDS[doc_type]:
-            return f"'{det['class']}' is not a field of a {DOC_LABELS[doc_type]}"
+            return f"'{det['class']}' is not a field of {with_article(DOC_LABELS[doc_type])}"
         ref_area = W * H
         if card_box and not card_box.get("unreliable"):
             cx1, cy1, cx2, cy2 = card_box["bbox"]
@@ -1287,31 +1536,113 @@ class IDCardVerifier:
 
     # ---------------- full pipeline ----------------
     def process(self, image, form: dict | None = None, expected_doc_type: str | None = None,
-                auto_orient: bool = True, manual_rotation: int = 0):
+                auto_orient: bool = True, manual_rotation: int = 0, pdf_password: str | None = None,
+                pdf_page: int | None = None):
         """Detect, OCR, validate and (optionally) verify against the user's form.
 
-        image: path, BGR numpy array, or raw bytes.
+        image: path, BGR numpy array, or raw bytes of an image OR a PDF.
         form:  {field: value} using the keys in FORM_FIELDS.
-        expected_doc_type: 'aadhaar' | 'pan' | 'dl' (the type the user claims to upload).
+        expected_doc_type: 'aadhaar' | 'pan' | 'dl' | 'none' (the type the user claims to upload;
+                           'none' = a random / other card, verified with an empty form).
         auto_orient: perspective-correct, deskew and pick the upright 0/90/180/270 orientation.
         manual_rotation: rotate clockwise by 0/90/180/270 before anything else (user override).
+        pdf_password: password of an encrypted PDF (e.g. e-Aadhaar).
+        pdf_page: 1-based page to check; None = check up to MAX_PDF_PAGES pages and use the best one.
+        Returns (report, image_used). For a PDF, image_used is the rendered page that was used.
         """
         t0 = datetime.now()
-        img = self._load(image)
+        data = self._read_bytes(image)
+        if data is None or not is_pdf(data):
+            report, img_used = self._process_image(self._load(image if data is None else data), form,
+                                                   expected_doc_type, auto_orient, manual_rotation)
+            report["source"] = {"type": "image"}
+            return report, img_used
+
+        pages, total = load_pdf_pages(data, pdf_password,
+                                      max_pages=max(MAX_PDF_PAGES, pdf_page or 0))
+        if pdf_page is not None:
+            if not 1 <= pdf_page <= total:
+                raise ValueError(f"Page {pdf_page} does not exist; the PDF has {total} page(s).")
+            pages = [p for p in pages if p["number"] == pdf_page]
+        results = []
+        for p in pages:
+            rep, im = self._process_image(p["image"], form, expected_doc_type, auto_orient, manual_rotation,
+                                          text_lines=p["text_lines"])
+            results.append((self._page_rank(rep, expected_doc_type), p, rep, im))
+            if (rep.get("verification") or {}).get("decision") == "VERIFIED":
+                break  # good enough, skip the remaining pages
+        rank, best_page, report, img_used = max(results, key=lambda r: r[0])
+        report["source"] = {
+            "type": "pdf", "pages_in_pdf": total, "pages_checked": [r[1]["number"] for r in results],
+            "page_used": best_page["number"], "text_layer": bool(best_page["text_lines"]),
+            "page_kind": best_page["kind"], "render_scale": best_page["render_scale"],
+            "rendered_size_px": [int(best_page["image"].shape[1]), int(best_page["image"].shape[0])],
+            "encrypted": bool(pdf_password),
+            "page_results": [{"page": r[1]["number"], "document": r[2]["document"]["label"],
+                              "points": (r[2]["document"]["evidence"].get(r[2]["document"]["type"]) or {})
+                              .get("points", 0),
+                              "decision": (r[2].get("verification") or {}).get("decision")} for r in results]}
+        if len(results) > 1:
+            report["warnings"].insert(0, f"PDF: checked page(s) {', '.join(str(r[1]['number']) for r in results)}"
+                                         f" of {total}; using page {best_page['number']}.")
+        if total > len(pages) and pdf_page is None:
+            report["warnings"].append(f"Only the first {len(pages)} of {total} PDF pages were checked.")
+        report["processing_time_sec"] = (datetime.now() - t0).total_seconds()
+        return report, img_used
+
+    @staticmethod
+    def _page_rank(report, expected_doc_type):
+        """Pick the PDF page that best shows the document: claimed type first, then evidence, then decision."""
+        doc = report["document"]
+        dec = (report.get("verification") or {}).get("decision")
+        # With "none" claimed, a page that IS an ID card must win, so the user is told about it.
+        claimed = doc["type"] == expected_doc_type and expected_doc_type != "none"
+        return (claimed, doc["type"] != "none",
+                (doc["evidence"].get(doc["type"]) or {}).get("points", 0),
+                {"VERIFIED": 3, "NEEDS_REVIEW": 2, "REJECTED": 1}.get(dec, 0))
+
+    def _process_image(self, img, form, expected_doc_type, auto_orient, manual_rotation, text_lines=None):
+        t0 = datetime.now()
         if manual_rotation:
             img = self._rot90(img, int(manual_rotation) % 360)
         quality = self.quality_checks(img)
         img_used, dets, orient = self.detect(img, auto_orient)
         rotation = orient["rotation"]
-        doc_type, doc_conf, card_box, votes, cards = self.decide_doc_type(dets)
+
+        # 1. Read every text box once (top-2 per class); the reads are cached and reused below.
+        ocr_cache = {}
+
+        def read(cls, bbox):
+            key = (cls, tuple(round(v, 1) for v in bbox))
+            if key not in ocr_cache:
+                ocr_cache[key] = self.ocr_field(img_used, {"bbox": list(key[1])}, CLASS_TO_FIELD[cls])
+            return ocr_cache[key]
+
+        class_reads = {}
+        for cls in {d["class"] for d in dets if d["class"] in CLASS_TO_FIELD}:
+            boxes = sorted((d for d in dets if d["class"] == cls and d["confidence"] >= MIN_FIELD_CONF
+                            and self._box_rules(d, None, img_used.shape, None) is None),
+                           key=lambda d: -d["confidence"])[:2]
+            reads = [read(cls, d["bbox"]) for d in boxes]
+            if reads:
+                class_reads[cls] = max(reads, key=lambda r: r["score"])
+
+        # 2. Document type from evidence that checks out (+ whole-page OCR when not conclusive).
+        doc_type, doc_conf, card_box, evidence, cards, page = self.decide_doc_type(
+            dets, class_reads, img_used, force_page=expected_doc_type == "none", text_lines=text_lines)
         warnings = list(quality["warnings"])
-        if doc_type is not None:
-            support = [d for d in dets if CLASS_TO_FIELD.get(d["class"]) in DOC_FIELDS[doc_type]
-                       and d["confidence"] >= 0.4]
-            if len(support) < 2:  # YOLO can "see" a card in blank/noisy images; a real card has fields
-                warnings.append(f"A {DOC_LABELS[doc_type]} was suggested but fewer than 2 of its fields were "
-                                f"found; treating the image as no readable ID card.")
-                doc_type, doc_conf, card_box = None, 0.0, None
+        card_says = {CARD_CLASSES[c["class"]] for c in cards if c["confidence"] >= 0.5}
+        if doc_type is None and card_says:
+            warnings.append("The card-box class suggested " + " / ".join(DOC_LABELS[t] for t in sorted(card_says)) +
+                            ", but no valid ID number or printed keyword of it was found; treating the image "
+                            "as None / other card.")
+        elif doc_type is not None and card_says and doc_type not in card_says:
+            warnings.append(f"Card-box class said {' / '.join(DOC_LABELS[t] for t in sorted(card_says))}, but the "
+                            f"verified evidence ({self._evidence_text(evidence[doc_type])}) is of "
+                            f"{with_article(DOC_LABELS[doc_type])}; using the evidence.")
+        if page.get("other_documents"):
+            warnings.append("Text of another document found on the image: " +
+                            ", ".join(page["other_documents"]) + ".")
 
         fixes = []
         if orient["perspective_corrected"]:
@@ -1324,10 +1655,14 @@ class IDCardVerifier:
             warnings.append("Orientation auto-fixed: " + ", ".join(fixes) + ".")
         if orient["uncertain"] and auto_orient:
             warnings.append("Card orientation is uncertain; for best results retake the photo upright and flat.")
-        if len({CARD_CLASSES[c["class"]] for c in cards}) > 1:
-            warnings.append("More than one card type detected in the image; using the most confident one.")
+        qualified = [t for t in evidence if evidence[t]["qualifies"]]
+        if len(qualified) > 1 and doc_type:
+            warnings.append("Evidence of more than one document type found (" +
+                            ", ".join(f"{DOC_LABELS[t]} {evidence[t]['points']} pts" for t in qualified) +
+                            f"); using {DOC_LABELS[doc_type]}.")
         if doc_type is None:
-            warnings.append("No ID card detected in the image.")
+            warnings.append("No valid Aadhaar, PAN or driving licence number or printed keyword found: "
+                            "document type is None / other card.")
 
         if card_box is not None:
             texts = [d for d in dets if d["class"] in CLASS_TO_FIELD]
@@ -1357,7 +1692,7 @@ class IDCardVerifier:
         for field, entries in per_field.items():
             best_entry, best_ocr = None, None
             for e in entries[:2]:
-                ocr = self.ocr_field(img_used, {"bbox": e["bbox"]}, field)
+                ocr = read(e["class"], e["bbox"])
                 e["ocr"] = {k: v for k, v in ocr.items() if k not in ("score", "extra")}
                 rank = ocr["score"] + 0.3 * e["confidence"]
                 if best_ocr is None or rank > best_ocr[0]:
@@ -1371,7 +1706,25 @@ class IDCardVerifier:
                                 "corrections": ocr["corrections"], "raw_text": ocr["raw_text"],
                                 "ocr_confidence": ocr["ocr_confidence"], "detection_confidence":
                                     best_entry["confidence"], "bbox": best_entry["bbox"],
-                                "detection_id": best_entry["id"], "extra": ocr["extra"]}
+                                "detection_id": best_entry["id"], "extra": ocr["extra"],
+                                "source": f"'{best_entry['class']}' box"}
+
+        # 3. The ID number may be printed several times (e-Aadhaar letter): if the user's number is not
+        #    what the box gave, look at the whole page before calling it a mismatch.
+        id_field = ID_FIELD.get(doc_type)
+        if id_field and form and form.get(id_field) and not page.get("ran"):
+            box_val = (extracted.get(id_field) or {}).get("value")
+            if normalize_user_value(id_field, form[id_field]) != box_val:
+                page = self.page_text(img_used, text_lines=text_lines)
+        page_ids = page.get("ids", {})
+        if id_field and len(page_ids.get(id_field, [])) == 1:
+            p = page_ids[id_field][0]
+            cur = extracted.get(id_field)
+            if cur is None or not cur["valid"]:
+                extracted[id_field] = {"value": p["value"], "valid": True, "errors": [], "corrections": [],
+                                       "raw_text": p["value"], "ocr_confidence": p["ocr_confidence"],
+                                       "detection_confidence": None, "bbox": None, "detection_id": None,
+                                       "extra": {}, "source": f"page text (seen {p['count']}x)"}
 
         self._cross_checks(extracted, doc_type, warnings)
 
@@ -1390,21 +1743,42 @@ class IDCardVerifier:
                                            for c in orient["candidates"]]},
             "model": {"weights": os.path.relpath(self.model_path, BASE_DIR), "conf_threshold": self.conf,
                       "iou_threshold": self.iou, "imgsz": self.imgsz, "device": "cuda" if self.gpu else "cpu"},
-            "document": {"type": doc_type, "label": DOC_LABELS.get(doc_type, "Unknown"),
+            "document": {"type": doc_type or "none", "label": DOC_LABELS[doc_type or "none"],
                          "confidence": doc_conf, "bbox": card_box["bbox"] if card_box else None,
                          "card_box_reliable": bool(card_box) and not card_box.get("unreliable"),
-                         "detected_from": "card box" if card_box else ("field votes" if votes else None)},
+                         "detected_from": "verified evidence (field OCR rules, page keywords)" if doc_type
+                         else None,
+                         "min_points_required": MIN_DOC_POINTS,
+                         "evidence": {t: dict(e, label=DOC_LABELS[t]) for t, e in evidence.items()},
+                         "page_text": {k: v for k, v in page.items()},
+                         "card_box_classes": [{"class": c["class"], "confidence": c["confidence"]}
+                                              for c in cards]},
             "detections": detections,
             "extracted_fields": {f: {k: v for k, v in e.items() if k != "extra"} for f, e in extracted.items()},
             "warnings": warnings,
         }
+        if form is None and expected_doc_type == "none":
+            form = {}  # nothing to compare; still give a decision (NOT_ID_CARD or NEEDS_REVIEW)
         if form is not None:
-            context = {"doc_from_card": card_box is not None and not card_box.get("unreliable"),
+            context = {"doc_id_verified": bool(doc_type and evidence[doc_type]["id_number"]),
+                       # some real evidence, but not enough to confirm (e.g. "DRIVING LICENCE" printed, no number)
+                       "suspected": [t for t, e in evidence.items() if e["strong"] and not e["qualifies"]],
                        "doc_confidence": doc_conf, "orientation_uncertain": orient["uncertain"],
-                       "quality_warnings": quality["warnings"]}
+                       "quality_warnings": quality["warnings"], "page_ids": page_ids}
             report["verification"] = self.verify(form, extracted, doc_type, expected_doc_type, context)
         report["processing_time_sec"] = (datetime.now() - t0).total_seconds()
         return to_native(report), img_used
+
+    @staticmethod
+    def _evidence_text(ev):
+        parts = []
+        if ev["id_number"]:
+            parts.append(f"valid ID number from {ev['id_number']['source']}")
+        if ev["keywords"]:
+            parts.append("printed " + "/".join(ev["keywords"]))
+        if ev["valid_fields"]:
+            parts.append("fields " + ", ".join(ev["valid_fields"]))
+        return "; ".join(parts) or "nothing"
 
     @staticmethod
     def _cross_checks(extracted, doc_type, warnings):
@@ -1436,17 +1810,20 @@ class IDCardVerifier:
 
     @staticmethod
     def verify(form, extracted, doc_type, expected_doc_type=None, context=None):
-        context = context or {"doc_from_card": True, "doc_confidence": 1.0, "orientation_uncertain": False}
+        context = context or {"doc_id_verified": True, "doc_confidence": 1.0, "orientation_uncertain": False}
+        if doc_type == "none":
+            doc_type = None
         user = validate_user_form(form, expected_doc_type or doc_type)
         fields, issues = {}, []
-        # A card-type mismatch is trusted only when the card box itself was detected confidently.
-        sure_doc = context.get("doc_from_card") and context.get("doc_confidence", 0) >= 0.6
+        expect_none = expected_doc_type == "none"
+        # A card-type mismatch is trusted only when a valid ID number of the detected type was read.
+        sure_doc = bool(context.get("doc_id_verified")) and context.get("doc_confidence", 0) >= 0.6
         type_mismatch = bool(expected_doc_type and doc_type and expected_doc_type != doc_type)
         if type_mismatch:
             issues.append(f"You selected {DOC_LABELS[expected_doc_type]} but the image "
-                          f"{'is' if sure_doc else 'looks like'} a {DOC_LABELS[doc_type]}.")
-        if doc_type is None:
-            issues.append("No ID card detected in the image.")
+                          f"{'is' if sure_doc else 'looks like'} {with_article(DOC_LABELS[doc_type])}.")
+        if doc_type is None and not expect_none:
+            issues.append("No Aadhaar, PAN or driving licence detected in the image (None / other card).")
         for field, u in user.items():
             row = {"label": FIELD_LABELS.get(field, field), "user_value": u["normalized"],
                    "user_input_valid": u["valid"], "user_input_errors": u["errors"],
@@ -1479,6 +1856,13 @@ class IDCardVerifier:
                         status, note = "LOW_CONFIDENCE", (note + "; " if note else "") + \
                             "OCR text is unclear, needs manual review"
                     row.update(status=status, similarity=sim, note=note)
+            # ID number printed more than once (e-Aadhaar letter): if the only valid number on the whole
+            # page is the user's, it matches even when the chosen box was misread or missing.
+            page_vals = {p["value"] for p in context.get("page_ids", {}).get(field, [])}
+            if u["valid"] and row["status"] in ("NOT_FOUND", "MISMATCH", "LOW_CONFIDENCE", "PARTIAL") \
+                    and page_vals == {u["normalized"]}:
+                row.update(status="MATCH", similarity=1.0, extracted_value=u["normalized"], extracted_valid=True,
+                           note="matched the number printed on the page (whole-page OCR)")
             fields[field] = row
 
         statuses = {f: r["status"] for f, r in fields.items()}
@@ -1494,11 +1878,28 @@ class IDCardVerifier:
         if any(s == "INVALID_INPUT" for s in statuses.values()):
             decision = "INVALID_INPUT"
             issues.append("Some form values break the field rules; fix them and resubmit.")
+        elif expect_none:
+            # The user says this is not an Aadhaar / PAN / DL.
+            suspected = context.get("suspected") or []
+            if doc_type is None and suspected:
+                decision = "NEEDS_REVIEW"
+                issues.append("The image looks like " + " / ".join(with_article(DOC_LABELS[t]) for t in suspected) +
+                              " (printed text or number found), but it could not be confirmed.")
+                issues.append(retake)
+            elif doc_type is None:
+                decision = "NOT_ID_CARD"
+                issues.append("No valid Aadhaar, PAN or driving licence number and no printed keyword of them "
+                              "was found: the image is treated as None / other card.")
+            else:
+                decision = "NEEDS_REVIEW"
         elif doc_type is None:
             decision = "NEEDS_REVIEW"
             issues.append(retake)
         elif type_mismatch:
-            decision = "REJECTED" if sure_doc and not bad_photo else "NEEDS_REVIEW"
+            # Fields of the claimed type are naturally "not found" on a different card, so only an
+            # uncertain orientation (not missing fields) blocks the rejection when the other type's
+            # ID number was verified.
+            decision = "REJECTED" if sure_doc and not context.get("orientation_uncertain") else "NEEDS_REVIEW"
             if decision == "NEEDS_REVIEW":
                 issues.append(retake)
         elif mismatched and bad_photo:
@@ -1533,6 +1934,16 @@ class IDCardVerifier:
                 "summary": {s: sum(1 for v in statuses.values() if v == s) for s in set(statuses.values())}}
 
     # ---------------- helpers ----------------
+    @staticmethod
+    def _read_bytes(image):
+        """Raw bytes of a path / bytes input (None for a numpy image)."""
+        if isinstance(image, np.ndarray):
+            return None
+        if isinstance(image, (bytes, bytearray)):
+            return bytes(image)
+        with open(str(image), "rb") as f:
+            return f.read()
+
     @staticmethod
     def _load(image):
         if isinstance(image, np.ndarray):
@@ -1579,10 +1990,13 @@ class IDCardVerifier:
 # --------------------------------------------------------------------------------------
 def main(argv=None):
     p = argparse.ArgumentParser(description="Verify an Indian ID card image against form data.")
-    p.add_argument("--image", required=True)
+    p.add_argument("--image", required=True, help="card image (jpg/png/...) or PDF")
+    p.add_argument("--pdf-password", help="password of an encrypted PDF (e-Aadhaar: e.g. RAJD2004)")
+    p.add_argument("--page", type=int, help="PDF page to check (default: best of the first pages)")
     p.add_argument("--form", help="JSON string with the form values")
     p.add_argument("--form-file", help="JSON file with the form values")
-    p.add_argument("--doc-type", choices=["aadhaar", "pan", "dl"], help="document type the user claims")
+    p.add_argument("--doc-type", choices=["aadhaar", "pan", "dl", "none"],
+                   help="document type the user claims ('none' = some other / random card)")
     p.add_argument("--weights", default=BEST_MODEL_PATH)
     p.add_argument("--conf", type=float, default=0.35)
     p.add_argument("--cpu", action="store_true")
@@ -1601,8 +2015,11 @@ def main(argv=None):
         form = json.loads(a.form)
 
     v = IDCardVerifier(a.weights, conf=a.conf, gpu=False if a.cpu else None)
-    report, img_used = v.process(a.image, form, a.doc_type, auto_orient=not a.no_auto_orient,
-                                 manual_rotation=a.rotate)
+    try:
+        report, img_used = v.process(a.image, form, a.doc_type, auto_orient=not a.no_auto_orient,
+                                     manual_rotation=a.rotate, pdf_password=a.pdf_password, pdf_page=a.page)
+    except ValueError as exc:  # unreadable image, bad PDF, missing / wrong PDF password
+        sys.exit(f"error: {exc}")
     text = json.dumps(report, indent=2, ensure_ascii=False)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
