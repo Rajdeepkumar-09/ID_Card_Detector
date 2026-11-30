@@ -11,8 +11,9 @@ import pandas as pd
 import streamlit as st
 
 from verification import (
-    BEST_MODEL_PATH, BLOOD_GROUPS, DOC_LABELS, FIELD_LABELS, FORM_FIELDS, INDIAN_STATES, VEHICLE_CLASSES,
-    IDCardVerifier,
+    BEST_MODEL_PATH, BLOOD_GROUPS, DOC_LABELS, FIELD_LABELS, FORM_FIELDS, INDIAN_STATES, MAX_PDF_PAGES,
+    MIN_DOC_POINTS, VEHICLE_CLASSES,
+    IDCardVerifier, PdfPasswordError, is_pdf, load_pdf_pages,
 )
 
 st.set_page_config(page_title="ID card verification", page_icon=":material/badge:", layout="wide")
@@ -22,6 +23,7 @@ DECISION_UI = {
     "NEEDS_REVIEW": (st.warning, ":material/rate_review:", "Needs manual review"),
     "REJECTED": (st.error, ":material/cancel:", "Rejected"),
     "INVALID_INPUT": (st.error, ":material/edit_off:", "Invalid form input"),
+    "NOT_ID_CARD": (st.info, ":material/credit_card_off:", "None: not an Aadhaar, PAN or driving licence"),
 }
 STATUS_ICON = {"MATCH": "✅ MATCH", "PARTIAL": "🟠 PARTIAL", "LOW_CONFIDENCE": "🟠 LOW_CONFIDENCE",
                "MISMATCH": "❌ MISMATCH", "INVALID_INPUT": "⛔ INVALID_INPUT", "NOT_FOUND": "⚪ NOT_FOUND"}
@@ -42,6 +44,13 @@ MAX_CHARS = {"aadhaar_number": 14, "vid": 19, "pan_number": 10, "dl_number": 18,
 @st.cache_resource(show_spinner="Loading YOLOv8 model and EasyOCR...")
 def load_verifier(conf: float) -> IDCardVerifier:
     return IDCardVerifier(BEST_MODEL_PATH, conf=conf)
+
+
+@st.cache_data(show_spinner="Opening PDF...", max_entries=4)
+def pdf_preview(data: bytes, password: str | None):
+    """Rendered pages (RGB) and total page count of an uploaded PDF."""
+    pages, total = load_pdf_pages(data, password, max_pages=MAX_PDF_PAGES)
+    return [(p["number"], cv2.cvtColor(p["image"], cv2.COLOR_BGR2RGB), bool(p["text_lines"])) for p in pages], total
 
 
 def form_input(field: str, doc: str):
@@ -88,8 +97,10 @@ with st.sidebar:
 
 # ------------------------------------------------------------------ main
 st.title("ID card verification")
-st.caption("Upload an Aadhaar, PAN or driving licence image, fill in the form, and compare the details "
-           "with what is printed on the card.")
+st.caption("Upload an Aadhaar, PAN or driving licence image or PDF, fill in the form, and compare the details "
+           "with what is printed on the card. Pick **None / other card** for any other card. "
+           "The card type is decided from evidence that checks out (a valid ID number, words printed on the "
+           "card, fields whose text passes the field rules), not from the model's card-box class.")
 
 doc = st.segmented_control("Document type", list(DOC_LABELS), default="aadhaar",
                            format_func=DOC_LABELS.get, key="doc_type")
@@ -97,12 +108,36 @@ doc = doc or "aadhaar"
 
 left, right = st.columns([1, 1], gap="large")
 with left:
-    upload = st.file_uploader("Card image", type=["jpg", "jpeg", "png", "bmp", "webp"])
+    upload = st.file_uploader("Card image or PDF", type=["jpg", "jpeg", "png", "bmp", "webp", "pdf"])
     manual_rotation = st.segmented_control(
         "Rotate before checking", [0, 90, 180, 270], default=0, key="manual_rotation",
         format_func=lambda d: "None" if d == 0 else f"{d}° clockwise",
         help="Manual fallback if the automatic orientation fix gets it wrong.") or 0
-    if upload is not None:
+    upload_is_pdf = upload is not None and is_pdf(upload.getvalue())
+    pdf_password, pdf_page, pdf_ok = None, None, True
+    if upload_is_pdf:
+        pdf_password = st.text_input(
+            "PDF password (if protected)", type="password", key="pdf_password",
+            help="A downloaded e-Aadhaar is protected: first 4 letters of the name in CAPITALS + year of "
+                 "birth, e.g. RAJD2004.") or None
+        try:
+            pages, total = pdf_preview(upload.getvalue(), pdf_password)
+        except PdfPasswordError as exc:
+            pdf_ok = False
+            st.warning(str(exc), icon=":material/lock:")
+        except ValueError as exc:
+            pdf_ok = False
+            st.error(str(exc))
+        else:
+            pdf_page = st.selectbox(
+                "Page to check", [None] + [n for n, _, _ in pages],
+                format_func=lambda n: f"Best page (auto, first {len(pages)} of {total})" if n is None
+                else f"Page {n}", key="pdf_page")
+            for n, rgb, has_text in pages if pdf_page is None else [p for p in pages if p[0] == pdf_page]:
+                st.image(IDCardVerifier._rot90(rgb, manual_rotation),
+                         caption=f"PDF page {n} of {total}" + (" (has a text layer)" if has_text else ""),
+                         alt=f"Uploaded PDF page {n}")
+    elif upload is not None:
         preview = cv2.imdecode(np.frombuffer(upload.getvalue(), np.uint8), cv2.IMREAD_COLOR)
         if preview is None:
             st.error("This file is not a readable image.")
@@ -115,22 +150,32 @@ with left:
 with right:
     with st.form(f"form_{doc}"):
         st.subheader(f"{DOC_LABELS[doc]} details")
+        if doc == "none":
+            st.caption("No details to fill in. The image is checked for a valid Aadhaar, PAN or driving "
+                       "licence number and their printed keywords; if none is found it is reported as "
+                       "None / other card.")
         values = {field: form_input(field, doc) for field in FORM_FIELDS[doc]}
         submitted = st.form_submit_button("Verify", icon=":material/fact_check:", type="primary",
                                           width="stretch")
 
 if submitted:
     if upload is None:
-        st.warning("Upload a card image first.", icon=":material/upload:")
+        st.warning("Upload a card image or PDF first.", icon=":material/upload:")
+    elif upload_is_pdf and not pdf_ok:
+        st.warning("Enter the correct PDF password first.", icon=":material/lock:")
     else:
         form = {k: v for k, v in values.items() if v not in (None, "")}
+        if doc == "none":
+            form = {}  # still run verification so the user gets a None / other-card decision
         verifier = load_verifier(conf)
         with st.spinner("Detecting fields and reading text..."):
             try:
-                report, img_used = verifier.process(upload.getvalue(), form or None, expected_doc_type=doc,
-                                                    auto_orient=auto_orient, manual_rotation=manual_rotation)
-            except ValueError as exc:
-                st.error(f"Could not read the image: {exc}")
+                report, img_used = verifier.process(upload.getvalue(), form if doc == "none" else (form or None),
+                                                    expected_doc_type=doc,
+                                                    auto_orient=auto_orient, manual_rotation=manual_rotation,
+                                                    pdf_password=pdf_password, pdf_page=pdf_page)
+            except ValueError as exc:  # unreadable image, bad PDF, wrong PDF password
+                st.error(f"Could not read the file: {exc}")
                 st.stop()
         st.session_state["result"] = {"report": report, "image": img_used, "name": upload.name}
 
@@ -156,12 +201,47 @@ for w in report["warnings"]:
     else:
         st.warning(w, icon=":material/warning:")
 
+src = report.get("source", {})
+if src.get("type") == "pdf":
+    st.info(f"PDF with {src['pages_in_pdf']} page(s): checked page(s) "
+            f"{', '.join(map(str, src['pages_checked']))}, results below are for **page {src['page_used']}**"
+            + (" (its text layer was used too)." if src["text_layer"] else ".")
+            + " Boxes refer to the rendered page.", icon=":material/picture_as_pdf:")
+    if len(src["page_results"]) > 1:
+        st.dataframe(pd.DataFrame(src["page_results"]), hide_index=True, alt="Result of each PDF page")
+
 with st.container(horizontal=True):
     st.metric("Detected document", report["document"]["label"], border=True)
     st.metric("Document confidence", f"{report['document']['confidence']:.0%}", border=True)
     st.metric("Boxes detected", len(report["detections"]), border=True)
     st.metric("Fields read", len(report["extracted_fields"]), border=True)
     st.metric("Processing time", f"{report['processing_time_sec']:.1f} s", border=True)
+
+with st.expander("Why this document type?", icon=":material/help:"):
+    d = report["document"]
+    st.caption(f"Points: valid ID number +3, keyword printed on the card +2, each other field whose text "
+               f"passes its rule +1, card-box class agrees +1 (fields that fail their rule count 0). A type needs at least "
+               f"{d['min_points_required']} points including a valid ID number or a keyword; otherwise the "
+               "image is None / other card. The card-box class alone can never decide.")
+    st.dataframe(pd.DataFrame([
+        {"Document": e["label"], "Points": e["points"], "Qualifies": e["qualifies"],
+         "Valid ID number": (f"{e['id_number']['value']} ({e['id_number']['source']})"
+                             if e["id_number"] else "-"),
+         "Keywords on card": ", ".join(e["keywords"]) or "-",
+         "Fields passing rules": ", ".join(e["valid_fields"]) or "-",
+         "Fields failing rules (ignored)": ", ".join(e["failed_fields"]) or "-",
+         "Card box agrees": e["card_box"]}
+        for e in d["evidence"].values()]), hide_index=True, alt="Evidence found for each document type")
+    pt = d["page_text"]
+    if pt.get("ran"):
+        st.caption(f"Whole-page OCR read {pt['lines']} text lines in {pt['seconds']:.1f} s."
+                   + (" Other documents mentioned: " + ", ".join(pt["other_documents"]) + "."
+                      if pt["other_documents"] else ""))
+    else:
+        st.caption("Whole-page OCR was skipped: the field boxes alone were conclusive.")
+    if d["card_box_classes"]:
+        st.caption("Card-box classes predicted by the model (ignored for the type): " + ", ".join(
+            f"{c['class']} {c['confidence']:.2f}" for c in d["card_box_classes"]))
 
 # ------------------------------------------------------------------ annotated image + tables
 view = report if show_rejected else dict(report, detections=[d for d in report["detections"]
@@ -204,7 +284,7 @@ with table_col:
 
     st.subheader("Extracted fields")
     ex_rows = [{"Field": FIELD_LABELS.get(f, f), "Value": e["value"], "Valid": e["valid"],
-                "Det. conf": e["detection_confidence"], "OCR conf": e["ocr_confidence"],
+                "Source": e.get("source", ""), "Det. conf": e["detection_confidence"], "OCR conf": e["ocr_confidence"],
                 "Raw OCR": e["raw_text"], "Rule errors": "; ".join(e["errors"]),
                 "Corrections": "; ".join(e["corrections"])}
                for f, e in report["extracted_fields"].items()]

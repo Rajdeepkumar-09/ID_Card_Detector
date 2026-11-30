@@ -1,6 +1,6 @@
 ---
 name: id-card-app
-description: Work on app.py, the Streamlit UI for ID card verification (upload card, fill form, view bounding boxes, confidences, comparison table and JSON report). Use when running, changing, styling, debugging or testing the Streamlit app for Aadhaar, PAN or driving licence verification.
+description: Work on app.py, the Streamlit UI for ID card verification (upload card image or PDF, fill form, view bounding boxes, confidences, document-type evidence, comparison table and JSON report). Use when running, changing, styling, debugging or testing the Streamlit app for Aadhaar, PAN, driving licence or None / other card verification.
 ---
 
 # ID card verification app (`app.py`)
@@ -26,10 +26,16 @@ the terminal. For F5, use a `debugpy` launch config with `"module": "streamlit"`
 
 - **Sidebar:** detection confidence slider (default 0.35), "Show rejected boxes" toggle, "Auto-fix
   orientation" toggle (default on), model info, and a "Field rules" expander.
-- **Document type** (`st.segmented_control`, key `doc_type`): Aadhaar / PAN / Driving licence. It
-  switches which form is shown (`FORM_FIELDS[doc]`).
-- **Left column:** file uploader, "Rotate before checking" (key `manual_rotation`; 0/90/180/270
-  clockwise, the manual fallback) and a rotated preview.
+- **Document type** (`st.segmented_control`, key `doc_type`, options = `list(DOC_LABELS)`): Aadhaar /
+  PAN / Driving licence / **None / other card**. It switches which form is shown (`FORM_FIELDS[doc]`);
+  "none" has an empty form with an explanatory caption and is always verified with `form={}`, so the
+  user gets `NOT_ID_CARD` or `NEEDS_REVIEW`.
+- **Left column:** file uploader ("Card image or PDF": jpg/jpeg/png/bmp/webp/pdf), "Rotate before
+  checking" (key `manual_rotation`; 0/90/180/270 clockwise, the manual fallback) and a rotated preview.
+  For a PDF (`is_pdf`): a "PDF password" input (key `pdf_password`, type password, e-Aadhaar hint),
+  page previews from `pdf_preview` (`@st.cache_data` around `load_pdf_pages`), and "Page to check"
+  (key `pdf_page`; `None` = best page automatically). `PdfPasswordError` shows a warning and blocks
+  Verify until the password is right.
 - **Right column:** `st.form("form_<doc>")` with one widget per field (`form_input`):
   - text inputs with `max_chars` for names and IDs
   - selectboxes for gender, blood group and state
@@ -37,14 +43,20 @@ the terminal. For F5, use a `debugpy` launch config with `"module": "streamlit"`
   - a text area for the address
 
   Widget keys are `<doc>_<field>`.
-- **On Verify:** `verifier.process(bytes, form, expected_doc_type=doc, auto_orient=..., manual_rotation=...)`.
+- **On Verify:** `verifier.process(bytes, form, expected_doc_type=doc, auto_orient=..., manual_rotation=...,
+  pdf_password=..., pdf_page=...)`. `ValueError` (bad image / PDF / password) is shown as an error.
   The result is stored in `st.session_state["result"]` as `{"report", "image", "name"}`, so it survives reruns.
+  For a PDF, `image` is the rendered page that was used.
 - **Results:**
-  - decision banner (`DECISION_UI`), with warnings below it ("Orientation auto-fixed …" is shown as info)
+  - decision banner (`DECISION_UI`, incl. `NOT_ID_CARD` as info), with warnings below it ("Orientation auto-fixed …" is shown as info)
+  - for a PDF (`report["source"]["type"] == "pdf"`): which page was used, and a per-page result table when several were checked
   - metrics row
+  - "Why this document type?" expander: per-type points, valid ID number + source, keywords, fields
+    passing / failing rules, card box agrees (`report["document"]["evidence"]`), and whether
+    whole-page OCR ran (`page_text`)
   - annotated image (on the orientation-corrected image, with a caption of the fixes applied), plus a hint to use manual rotation when the orientation is uncertain, and a PNG download
   - "Form vs card" table
-  - "Extracted fields" table (raw OCR, corrections, rule errors)
+  - "Extracted fields" table (source box / page text, raw OCR, corrections, rule errors)
   - "All detections" table (class, confidence, xyxy box, used / rejected reason)
   - JSON report with a download button
 
@@ -77,4 +89,6 @@ red = mismatch / invalid, grey = rejected box, dark blue = card box, purple = gr
 2. **AppTest**, for the results view: run `verifier.process(...)` on a real image, put the result into
    `at.session_state["result"]`, then `at.run()`. Check for no `at.exception`, and inspect `at.success` / `at.warning` / `at.info`, `at.metric` and `at.dataframe`. Use `AppTest.from_file(r"C:/id_card/app.py", default_timeout=120)`.
 3. Check the server console for deprecation warnings, then stop the server (on Windows: find the PID listening on the port and `Stop-Process` it).
-4. File upload and the drawn boxes can only be checked in a real browser.
+4. File upload (images and PDFs, incl. the password box and page picker) and the drawn boxes can only be checked in a real browser.
+5. Text that mentions thresholds must read them from `verification.py` (e.g. `MIN_DOC_POINTS`,
+   `report["document"]["min_points_required"]`), not hard-code numbers.
