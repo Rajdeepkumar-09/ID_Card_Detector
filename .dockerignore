@@ -10,3 +10,15 @@
 !runs/detect/ID_Card_Detection/multi_class_final_small/
 !runs/detect/ID_Card_Detection/multi_class_final_small/weights/
 !runs/detect/ID_Card_Detection/multi_class_final_small/weights/best.pt
+!runs/detect/Card_Locator/
+!runs/detect/Card_Locator/locator_v8n-2/
+!runs/detect/Card_Locator/locator_v8n-2/weights/
+!runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
+!runs/detect/Card_Locator/
+!runs/detect/Card_Locator/locator_v8n-2/
+!runs/detect/Card_Locator/locator_v8n-2/weights/
+!runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
+!runs/detect/Card_Locator/
+!runs/detect/Card_Locator/locator_v8n-2/
+!runs/detect/Card_Locator/locator_v8n-2/weights/
+!runs/detect/Card_Locator/locator_v8n-2/weights/best.pt

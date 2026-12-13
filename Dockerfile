@@ -10,5 +10,8 @@ RUN python -m pip install --no-cache-dir --extra-index-url https://download.pyto
     python -m pip check
 COPY verification.py batch_inference.py extract.py ./
 COPY runs/detect/ID_Card_Detection/multi_class_final_small/weights/best.pt ./runs/detect/ID_Card_Detection/multi_class_final_small/weights/best.pt
+COPY runs/detect/Card_Locator/locator_v8n-2/weights/best.pt ./runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
+COPY runs/detect/Card_Locator/locator_v8n-2/weights/best.pt ./runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
+COPY runs/detect/Card_Locator/locator_v8n-2/weights/best.pt ./runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
 ENV TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor TRITON_CACHE_DIR=/cache/triton
 ENTRYPOINT ["python", "batch_inference.py"]
