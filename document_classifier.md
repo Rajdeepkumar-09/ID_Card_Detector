@@ -1198,8 +1198,8 @@ Run scripts with `PYTHONIOENCODING=utf-8` so card text prints properly on Window
   ~340 px wide, so names come out with one-letter errors).
 - **Where the plan and data live.** The local notes `fix_letter.md` (why and how the card locator was
   built, results per phase) and `locator_dataset.md` (every data source, labelling method, splits and training
-  results), and the three notebooks `card_locator_dataset.ipynb`, `card_locator_letters.ipynb`,
-  `card_locator_train.ipynb`.
+  results) are kept on disk only, not in git. The code for the locator data and training is in the
+  three notebooks `card_locator_dataset.ipynb`, `card_locator_letters.ipynb`, `card_locator_train.ipynb`.
 - **Possible next steps.** Read name / DOB straight from the text layer of a real (vector)
   e-Aadhaar PDF; retrain the locator with more real letters (the two blocked Roboflow sets can be
   retried after 2026-12-17); a classifier vote (Aadhaar / PAN / DL / none) could be added to the
