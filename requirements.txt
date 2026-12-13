@@ -16,3 +16,6 @@ pandas>=2.0
 
 # GPU: torch/torchvision come with ultralytics/easyocr as CPU builds by default.
 # For CUDA install them first, e.g.: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+
+# Render PDF pages for the existing image verifier
+pypdfium2==4.30.0

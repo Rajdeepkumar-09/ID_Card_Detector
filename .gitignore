@@ -1,9 +1,10 @@
-# Ignore virtual environments
+__pycache__/
 venv/
 venv-gpu/
-
-
-# Ignore the entire Data folder
+.venv/
 Data/
-# Secrets (API keys)
+samples/
+outputs/
+.local-integration-backup/
 .env
+.env.*

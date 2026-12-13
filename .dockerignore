@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!requirements-inference.lock
+!verification.py
+!batch_inference.py
+!extract.py
+!runs/
+!runs/detect/
+!runs/detect/ID_Card_Detection/
+!runs/detect/ID_Card_Detection/multi_class_final_small/
+!runs/detect/ID_Card_Detection/multi_class_final_small/weights/
+!runs/detect/ID_Card_Detection/multi_class_final_small/weights/best.pt
