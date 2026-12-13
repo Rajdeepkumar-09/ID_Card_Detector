@@ -4,6 +4,7 @@ Run:  venv-gpu\\Scripts\\streamlit run app.py
 """
 
 import json
+import os
 
 import cv2
 import numpy as np
@@ -11,8 +12,8 @@ import pandas as pd
 import streamlit as st
 
 from verification import (
-    BEST_MODEL_PATH, BLOOD_GROUPS, DOC_LABELS, FIELD_LABELS, FORM_FIELDS, INDIAN_STATES, MAX_PDF_PAGES,
-    MIN_DOC_POINTS, VEHICLE_CLASSES,
+    BEST_MODEL_PATH, BLOOD_GROUPS, CROP_LOW_RES_WIDTH, DOC_LABELS, FIELD_LABELS, FORM_FIELDS, INDIAN_STATES,
+    LOCATOR_CONF, LOCATOR_MODEL_PATH, LOCATOR_SKIP_AREA, MAX_PDF_PAGES, MIN_DOC_POINTS, VEHICLE_CLASSES,
     IDCardVerifier, PdfPasswordError, is_pdf, load_pdf_pages,
 )
 
@@ -42,8 +43,8 @@ MAX_CHARS = {"aadhaar_number": 14, "vid": 19, "pan_number": 10, "dl_number": 18,
 
 
 @st.cache_resource(show_spinner="Loading YOLOv8 model and EasyOCR...")
-def load_verifier(conf: float) -> IDCardVerifier:
-    return IDCardVerifier(BEST_MODEL_PATH, conf=conf)
+def load_verifier(conf: float, use_locator: bool) -> IDCardVerifier:
+    return IDCardVerifier(BEST_MODEL_PATH, conf=conf, use_locator=use_locator)
 
 
 @st.cache_data(show_spinner="Opening PDF...", max_entries=4)
@@ -82,8 +83,17 @@ with st.sidebar:
     auto_orient = st.toggle("Auto-fix orientation", value=True,
                             help="Flatten perspective, straighten tilt and turn the card upright "
                                  "(0/90/180/270) before reading it.")
+    locator_available = os.path.exists(LOCATOR_MODEL_PATH)
+    use_locator = st.toggle("Read located cards separately", value=locator_available,
+                            disabled=not locator_available,
+                            help="The card locator finds each card in the image (e.g. the two cut-out cards on "
+                                 "an e-Aadhaar letter), crops it at full resolution and reads it on its own. "
+                                 "The whole image is still read; crops only fill fields it missed. Skipped "
+                                 f"when one card fills more than {LOCATOR_SKIP_AREA:.0%} of the image.")
+    if not locator_available:
+        st.caption("Card locator weights not found, so only the whole image is read.")
     st.caption("Model: `multi_class_final_small/weights/best.pt` (YOLOv8s, mAP50-95 0.763). "
-               "OCR: EasyOCR (English).")
+               "Card locator: `locator_v8n-2` (YOLOv8n). OCR: EasyOCR (English).")
     with st.expander("Field rules"):
         st.markdown(
             "- **Name / father name**: letters A-Z / a-z and single spaces only, at least 2 letters\n"
@@ -119,7 +129,7 @@ with left:
         pdf_password = st.text_input(
             "PDF password (if protected)", type="password", key="pdf_password",
             help="A downloaded e-Aadhaar is protected: first 4 letters of the name in CAPITALS + year of "
-                 "birth, e.g. RAJD2004.") or None
+                 "birth, e.g. ASHA1990.") or None
         try:
             pages, total = pdf_preview(upload.getvalue(), pdf_password)
         except PdfPasswordError as exc:
@@ -167,7 +177,7 @@ if submitted:
         form = {k: v for k, v in values.items() if v not in (None, "")}
         if doc == "none":
             form = {}  # still run verification so the user gets a None / other-card decision
-        verifier = load_verifier(conf)
+        verifier = load_verifier(conf, use_locator)
         with st.spinner("Detecting fields and reading text..."):
             try:
                 report, img_used = verifier.process(upload.getvalue(), form if doc == "none" else (form or None),
@@ -198,6 +208,8 @@ else:
 for w in report["warnings"]:
     if w.startswith("Orientation auto-fixed"):
         st.info(w, icon=":material/screen_rotation:")
+    elif w.startswith("Card locator"):
+        st.info(w, icon=":material/crop_free:")
     else:
         st.warning(w, icon=":material/warning:")
 
@@ -242,6 +254,33 @@ with st.expander("Why this document type?", icon=":material/help:"):
     if d["card_box_classes"]:
         st.caption("Card-box classes predicted by the model (ignored for the type): " + ", ".join(
             f"{c['class']} {c['confidence']:.2f}" for c in d["card_box_classes"]))
+
+loc = report.get("locator") or {}
+if loc.get("enabled"):
+    with st.expander("Card locator" + (": fields read from the located cards" if loc.get("used") else ""),
+                     icon=":material/crop_free:"):
+        if loc.get("skipped"):
+            st.caption(f"Not used: {loc['skipped']}. Only the whole image was read.")
+        else:
+            st.caption(f"Cards found at confidence ≥ {LOCATOR_CONF}. Each card was cropped and read on its own; "
+                       "per field the whole-image reading is kept when it is valid, and crops fill the rest. "
+                       f"Cards under {CROP_LOW_RES_WIDTH} px wide can confirm a match but not prove a mismatch.")
+        if loc.get("views"):
+            st.dataframe(pd.DataFrame([
+                {"Card": v["card"], "Class": v["class"].replace("_", " "), "Confidence": v["confidence"],
+                 "Size in image (px)": "×".join(map(str, v["crop_size_px"])),
+                 "Read at (px)": "×".join(map(str, v["read_size_px"])), "Source": v["source"],
+                 "Small (low-res)": v["low_res"], "Read as": v["document"]}
+                for v in loc["views"]]), hide_index=True, alt="Cards found by the card locator",
+                column_config={"Confidence": st.column_config.NumberColumn(format="%.2f")})
+        elif loc.get("boxes"):
+            st.dataframe(pd.DataFrame([
+                {"Class": b["class"].replace("_", " "), "Confidence": b["confidence"],
+                 "Share of image": b["area_share"]} for b in loc["boxes"]]),
+                hide_index=True, alt="Cards found by the card locator",
+                column_config={"Share of image": st.column_config.NumberColumn(format="percent")})
+        if loc.get("chosen"):
+            st.caption(f"Result built from: **{loc['chosen']}**.")
 
 # ------------------------------------------------------------------ annotated image + tables
 view = report if show_rejected else dict(report, detections=[d for d in report["detections"]

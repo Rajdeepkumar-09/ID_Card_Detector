@@ -29,7 +29,7 @@ CLI
     python verification.py --image card.jpg --form '{"name": "Man Singh", "aadhaar_number": "4286 1942 4629"}'
     python verification.py --image card.jpg --form-file form.json --out result.json --annotated boxes.jpg
     python verification.py --image card.jpg --rotate 90 --no-auto-orient   (manual orientation)
-    python verification.py --image eaadhaar.pdf --pdf-password RAJD2004 --doc-type aadhaar --form-file form.json
+    python verification.py --image eaadhaar.pdf --pdf-password ASHA1990 --doc-type aadhaar --form-file form.json
     (PDF: pages are rendered with pypdfium2, the best of the first pages is used, the text layer helps)
 """
 
@@ -50,6 +50,22 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BEST_MODEL_PATH = os.path.join(
     BASE_DIR, "runs", "detect", "ID_Card_Detection", "multi_class_final_small", "weights", "best.pt"
 )
+
+# Card locator (phase 5 of fix_letter.md): a small YOLOv8n that boxes whole cards, including the two
+# cut-out cards on an e-Aadhaar letter. Each card is cropped from the full-resolution upload and read
+# on its own; the whole image is still read as before and wins ties, so the result is never worse.
+# If the weights file is missing the pipeline runs exactly as without the locator.
+LOCATOR_MODEL_PATH = os.path.join(
+    BASE_DIR, "runs", "detect", "Card_Locator", "locator_v8n-2", "weights", "best.pt"
+)
+LOCATOR_CLASSES = ["aadhaar_front", "aadhaar_back", "pan_card", "dl_card", "other_card"]
+LOCATOR_CONF = 0.5            # confidence for a located card to be cropped
+LOCATOR_MAX_BOXES = 4         # at most this many cards are cropped and read
+LOCATOR_SKIP_AREA = 0.80      # a card covering more of the image than this is already a tight card
+LOCATOR_PAD = 0.05            # padding around a located card, as a share of its width / height
+CROP_MIN_WIDTH = 800          # small crops are upscaled to this width before reading
+CROP_LOW_RES_WIDTH = 600      # crops narrower than this (before upscaling) cannot prove a mismatch
+PDF_CROP_WIDTH = 1200         # a card on a digital PDF page is re-rendered about this wide
 
 # --------------------------------------------------------------------------------------
 # Model classes -> document types / form fields
@@ -419,16 +435,36 @@ def is_pdf(data) -> bool:
     return isinstance(data, (bytes, bytearray)) and data[:1024].lstrip()[:5] == b"%PDF-"
 
 
-def trim_white_margins(img, thresh=245, pad=12):
+def trim_white_margins(img, thresh=245, pad=12, return_offset=False):
     """Cut plain white page margins around the content (PDF pages are mostly paper)."""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     ys, xs = np.where(gray < thresh)
     if len(xs) < 50:
-        return img
+        return (img, (0, 0)) if return_offset else img
     h, w = gray.shape
     x1, x2 = max(0, xs.min() - pad), min(w, xs.max() + pad + 1)
     y1, y2 = max(0, ys.min() - pad), min(h, ys.max() + pad + 1)
-    return img[y1:y2, x1:x2]
+    return (img[y1:y2, x1:x2], (int(x1), int(y1))) if return_offset else img[y1:y2, x1:x2]
+
+
+def render_pdf_region(data: bytes, password: str | None, page_index: int, scale: float, offset, box,
+                      target_width: int = PDF_CROP_WIDTH):
+    """Re-render one region of a digital PDF page sharper. box is xyxy in the rendered (trimmed) page
+    image made at `scale` with trim `offset`; the result is about target_width pixels wide."""
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(bytes(data), password=password or None)
+    try:
+        page = doc[page_index]
+        w_pt, h_pt = page.get_size()
+        x1, y1, x2, y2 = [(v + o) / scale for v, o in zip(box, (*offset, *offset))]   # points from top-left
+        new_scale = max(scale, target_width / max(x2 - x1, 1e-3))
+        # crop = (left, bottom, right, top) amounts to cut off, in points
+        crop = (max(0.0, x1), max(0.0, h_pt - y2), max(0.0, w_pt - x2), max(0.0, y1))
+        rgb = np.array(page.render(scale=new_scale, crop=crop).to_pil().convert("RGB"))
+        page.close()
+    finally:
+        doc.close()
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
 def load_pdf_pages(data: bytes, password: str | None = None, max_pages: int = MAX_PDF_PAGES):
@@ -446,7 +482,7 @@ def load_pdf_pages(data: bytes, password: str | None = None, max_pages: int = MA
             raise PdfPasswordError(
                 "This PDF is password protected. " + ("The password is wrong. " if password else "") +
                 "For a downloaded e-Aadhaar the password is the first 4 letters of the name in CAPITALS "
-                "followed by the year of birth, e.g. RAJD2004.") from exc
+                "followed by the year of birth, e.g. ASHA1990.") from exc
         raise ValueError(f"Could not open the PDF: {exc}") from exc
     pages = []
     try:
@@ -480,7 +516,8 @@ def load_pdf_pages(data: bytes, password: str | None = None, max_pages: int = MA
                 text = ""
             page.close()
             lines = [l.strip() for l in re.split(r"[\r\n]+", text) if l.strip()]
-            pages.append({"number": i + 1, "image": trim_white_margins(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)),
+            image, offset = trim_white_margins(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), return_offset=True)
+            pages.append({"number": i + 1, "image": image, "trim_offset": offset, "scale": scale,
                           "text_lines": lines, "width_pt": w_pt, "height_pt": h_pt, "kind": kind,
                           "render_scale": round(scale, 3)})
     finally:
@@ -1096,7 +1133,8 @@ def compare_field(field, user_val, ocr_val, ocr_conf, extra=None):
 # --------------------------------------------------------------------------------------
 class IDCardVerifier:
     def __init__(self, model_path: str = BEST_MODEL_PATH, conf: float = 0.35, iou: float = 0.45,
-                 imgsz: int = 800, gpu: bool | None = None, languages=("en",)):
+                 imgsz: int = 800, gpu: bool | None = None, languages=("en",),
+                 use_locator: bool = True, locator_path: str = LOCATOR_MODEL_PATH):
         import torch
         import easyocr
         from ultralytics import YOLO
@@ -1107,6 +1145,20 @@ class IDCardVerifier:
         self.model_path = model_path
         self.conf, self.iou, self.imgsz = conf, iou, imgsz
         self.reader = easyocr.Reader(list(languages), gpu=self.gpu, verbose=False)
+        # Card locator: optional; without its weights the pipeline is unchanged.
+        self.locator_path = locator_path
+        self.locator = YOLO(locator_path) if use_locator and locator_path and os.path.exists(locator_path) else None
+
+    def locate_cards(self, img):
+        """Whole cards on the image (incl. the cut-out cards of an e-Aadhaar letter), best first.
+        Returns [{"class", "confidence", "bbox" (xyxy pixels)}]; empty when the locator is off."""
+        if self.locator is None:
+            return []
+        r = self.locator.predict(img, imgsz=640, conf=LOCATOR_CONF, device=self.device, verbose=False)[0]
+        boxes = [{"class": LOCATOR_CLASSES[int(c)], "confidence": round(float(cf), 3),
+                  "bbox": [round(float(v), 1) for v in b]}
+                 for c, cf, b in zip(r.boxes.cls.tolist(), r.boxes.conf.tolist(), r.boxes.xyxy.tolist())]
+        return sorted(boxes, key=lambda b: -b["confidence"])[:LOCATOR_MAX_BOXES]
 
     # ---------------- image quality ----------------
     @staticmethod
@@ -1566,8 +1618,12 @@ class IDCardVerifier:
             pages = [p for p in pages if p["number"] == pdf_page]
         results = []
         for p in pages:
+            renderer = None
+            if p["kind"] == "vector":  # a digital page can be re-rendered sharper around a located card
+                renderer = (lambda box, p=p: render_pdf_region(data, pdf_password, p["number"] - 1, p["scale"],
+                                                               p["trim_offset"], box))
             rep, im = self._process_image(p["image"], form, expected_doc_type, auto_orient, manual_rotation,
-                                          text_lines=p["text_lines"])
+                                          text_lines=p["text_lines"], region_renderer=renderer)
             results.append((self._page_rank(rep, expected_doc_type), p, rep, im))
             if (rep.get("verification") or {}).get("decision") == "VERIFIED":
                 break  # good enough, skip the remaining pages
@@ -1601,7 +1657,243 @@ class IDCardVerifier:
                 (doc["evidence"].get(doc["type"]) or {}).get("points", 0),
                 {"VERIFIED": 3, "NEEDS_REVIEW": 2, "REJECTED": 1}.get(dec, 0))
 
-    def _process_image(self, img, form, expected_doc_type, auto_orient, manual_rotation, text_lines=None):
+    def _process_image(self, img, form, expected_doc_type, auto_orient, manual_rotation, text_lines=None,
+                       region_renderer=None):
+        """Read the whole image as before; if the card locator finds cards that are not already filling the
+        image (e.g. the cut-out cards of an e-Aadhaar letter), also read each card crop and keep whichever
+        reading gives the best-supported result. The whole-image result wins ties."""
+        t0 = datetime.now()
+        whole, whole_img, whole_int = self._process_view(img, form, expected_doc_type, auto_orient,
+                                                         manual_rotation, text_lines)
+        whole_int["view"] = "whole image"
+        info = {"enabled": self.locator is not None, "used": False}
+        if self.locator is not None:
+            info["weights"] = os.path.relpath(self.locator_path, BASE_DIR)
+        if self.locator is None:
+            whole["locator"] = info
+            return whole, whole_img
+
+        src = self._rot90(img, int(manual_rotation) % 360) if manual_rotation else img
+        H, W = src.shape[:2]
+        boxes = self.locate_cards(src)
+        info["boxes"] = [dict(b, area_share=round((b["bbox"][2] - b["bbox"][0]) * (b["bbox"][3] - b["bbox"][1]) /
+                                                  (W * H), 3)) for b in boxes]
+        if not boxes:
+            info["skipped"] = "no card located"
+        elif any(b["area_share"] > LOCATOR_SKIP_AREA for b in info["boxes"]):
+            info["skipped"] = f"a card covers more than {LOCATOR_SKIP_AREA:.0%} of the image (already a tight card)"
+        if "skipped" in info:
+            whole["locator"] = info
+            return whole, whole_img
+
+        # Read every located card on its own.
+        views = []
+        for i, b in enumerate(boxes):
+            crop, meta = self._crop_card(src, b["bbox"], region_renderer if not manual_rotation else None)
+            if crop is None:
+                continue
+            rep, cimg, internal = self._process_view(crop, form, expected_doc_type, auto_orient, 0, None,
+                                                     low_res=meta["low_res"])
+            internal["view"] = f"card {i + 1} crop"
+            views.append({"id": i, "box": b, "meta": meta, "report": rep, "img": cimg, "int": internal})
+
+        # Combine ALL readings of the same card (whole image + its located cards); per field the clearest
+        # read is used, whether it matches the form or not. Never pick the view that happens to verify:
+        # a crop without a field (e.g. the back card has no DOB) must not hide a mismatch seen elsewhere.
+        # Only when the image shows two different credible ID numbers (two people) is each ID read alone.
+        def cred_id(internal):
+            t = internal["doc_type"]
+            e = (internal["extracted"].get(ID_FIELD[t]) or {}) if t else {}
+            if e.get("valid") and len(e.get("corrections", [])) <= 2 and (e.get("ocr_confidence") or 0) >= 0.4:
+                return t, e["value"]
+            return None
+
+        whole_m = ("whole", whole, whole_int)
+        ids = {cred_id(m[2]) for m in [whole_m] + [("crop", v["report"], v["int"]) for v in views]} - {None}
+        if len(ids) <= 1:
+            cands = [{"name": "whole image + located cards", "members": [whole_m] +
+                      [("crop", v["report"], v["int"]) for v in views], "views": views}]
+        else:
+            cands = []
+            for idv in sorted(ids):
+                vs = [v for v in views if cred_id(v["int"]) == idv]
+                if vs:
+                    cands.append({"name": "located card(s) " + ", ".join(str(v["id"] + 1) for v in vs) +
+                                  f" ({DOC_LABELS[idv[0]]} {idv[1]})",
+                                  "members": [("crop", v["report"], v["int"]) for v in vs], "views": vs})
+        scored = []
+        for c in cands:
+            merged = self._merge_members(c["members"], form, expected_doc_type)
+            if merged is None:
+                continue
+            if merged["doc_type"] and merged["doc_type"] != whole_int["doc_type"] and \
+                    not any(cred_id(m[2]) for m in c["members"] if m[2]["doc_type"] == merged["doc_type"]):
+                # A crop may change the document type only with a credible ID number: a blurry crop can
+                # turn joined, heavily corrected OCR text into a pattern-valid but fake number.
+                continue
+            scored.append((self._candidate_rank(merged, expected_doc_type, False), c, merged))
+        crop_used = False
+        if scored:
+            rank, best, merged = max(scored, key=lambda s: s[0])
+            crop_used = merged["doc_type"] != whole_int["doc_type"] or \
+                any(e.get("view") != "whole image" for e in merged["extracted"].values())
+        info["views"] = [{"card": v["id"] + 1, "class": v["box"]["class"], "confidence": v["box"]["confidence"],
+                          "bbox": v["box"]["bbox"], "crop_size_px": v["meta"]["crop_size"],
+                          "read_size_px": [int(v["img"].shape[1]), int(v["img"].shape[0])],
+                          "source": v["meta"]["source"], "low_res": v["meta"]["low_res"],
+                          "document": v["report"]["document"]["label"],
+                          "decision": (v["report"].get("verification") or {}).get("decision")} for v in views]
+        info["candidates"] = [{"name": c["name"], "document": DOC_LABELS[m["doc_type"] or "none"],
+                               "decision": (m["verification"] or {}).get("decision")} for _, c, m in scored]
+        info["chosen"] = best["name"] if crop_used else "whole image"
+        if not crop_used:
+            whole["locator"] = info
+            whole["processing_time_sec"] = (datetime.now() - t0).total_seconds()
+            return whole, whole_img
+
+        # A crop reading won: build the report on the uploaded image (after manual rotation).
+        info["used"] = True
+        report = self._report_from_crops(whole, best, merged, src, manual_rotation)
+        report["locator"] = info
+        report["processing_time_sec"] = (datetime.now() - t0).total_seconds()
+        return to_native(report), src
+
+    def _crop_card(self, img, bbox, region_renderer=None):
+        """Crop a located card with padding from the full-resolution image (or re-render it from a
+        digital PDF); upscale small crops. Returns (crop, meta)."""
+        H, W = img.shape[:2]
+        x1, y1, x2, y2 = bbox
+        px, py = LOCATOR_PAD * (x2 - x1), LOCATOR_PAD * (y2 - y1)
+        x1, y1 = int(max(0, x1 - px)), int(max(0, y1 - py))
+        x2, y2 = int(min(W, x2 + px)), int(min(H, y2 + py))
+        if x2 - x1 < 20 or y2 - y1 < 20:
+            return None, None
+        meta = {"offset": [x1, y1], "crop_size": [x2 - x1, y2 - y1], "source": "image crop", "scale": 1.0}
+        crop = None
+        if region_renderer is not None:
+            try:
+                crop = region_renderer([x1, y1, x2, y2])
+                meta["source"] = "PDF region re-rendered"
+            except Exception:  # noqa: BLE001 - fall back to the image crop
+                crop = None
+        if crop is None:
+            crop = img[y1:y2, x1:x2]
+        meta["low_res"] = bool(crop.shape[1] < CROP_LOW_RES_WIDTH)
+        if crop.shape[1] < CROP_MIN_WIDTH:
+            f = CROP_MIN_WIDTH / crop.shape[1]
+            crop = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+        meta["scale"] = crop.shape[1] / (x2 - x1)   # read-image pixels per source pixel
+        return crop, meta
+
+    def _merge_members(self, members, form, expected_doc_type):
+        """Combine the readings of one candidate (one view, or an Aadhaar front + back pair):
+        per field the best valid read; one document type, or None when the members disagree."""
+        typed = [m for m in members if m[2]["doc_type"]]
+        doc_type = max(typed, key=lambda m: m[2]["evidence"][m[2]["doc_type"]]["points"])[2]["doc_type"] \
+            if typed else None
+        # readings that decided on another document type belong to another card: leave them out
+        members = [m for m in members if m[2]["doc_type"] in (None, doc_type)]
+        allowed = set(DOC_FIELDS.get(doc_type, [])) if doc_type else None
+        extracted = {}
+        # Per field: a valid read wins; between valid reads the whole image wins (today's result is kept),
+        # so crops only fill fields the whole image missed or could not read; then OCR confidence.
+        def key(kind, e):
+            return (bool(e["valid"]), kind == "whole", e["ocr_confidence"] or 0)
+        for kind, _, internal in members:
+            for f, e in internal["extracted"].items():
+                if allowed is not None and f not in allowed:
+                    continue
+                cur = extracted.get(f)
+                if cur is None or key(kind, e) > key(cur["_kind"], cur):
+                    extracted[f] = dict(e, view=internal.get("view"), _kind=kind)
+        extracted = {f: {k: v for k, v in e.items() if k != "_kind"} for f, e in extracted.items()}
+        best_ev = max((m[2]["evidence"].get(doc_type) for m in members if doc_type), default=None,
+                      key=lambda e: e["points"] if e else -1)
+        page_ids = {}
+        for _, _, internal in members:
+            for f, vals in internal["page_ids"].items():
+                seen = {p["value"] for p in page_ids.get(f, [])}
+                page_ids.setdefault(f, []).extend(p for p in vals if p["value"] not in seen)
+        ctx = {"doc_id_verified": any(m[2]["context"]["doc_id_verified"] and m[2]["doc_type"] == doc_type
+                                      for m in members),
+               "suspected": sorted({t for m in members for t in m[2]["context"]["suspected"]}),
+               "doc_confidence": max(m[2]["doc_conf"] or 0 for m in members),
+               "orientation_uncertain": all(m[2]["context"]["orientation_uncertain"] for m in members),
+               "quality_warnings": [], "page_ids": page_ids}
+        verification = None
+        if form is not None or expected_doc_type == "none":
+            verification = self.verify(form or {}, extracted, doc_type, expected_doc_type, ctx)
+        return {"doc_type": doc_type, "extracted": extracted, "evidence": best_ev, "context": ctx,
+                "verification": verification, "doc_conf": ctx["doc_confidence"]}
+
+    @staticmethod
+    def _candidate_rank(m, expected_doc_type, is_whole):
+        """Best-supported reading first: VERIFIED, then the claimed type, then any ID type, then evidence
+        points, then matched fields; the whole image wins ties (today's behaviour)."""
+        ver = m["verification"] or {}
+        matched = sum(1 for r in ver.get("fields", {}).values() if r["status"] == "MATCH")
+        claimed = expected_doc_type not in (None, "none") and m["doc_type"] == expected_doc_type
+        valid_fields = sum(1 for e in m["extracted"].values() if e["valid"])
+        return (ver.get("decision") == "VERIFIED", claimed, m["doc_type"] is not None,
+                (m["evidence"] or {}).get("points", 0), matched, is_whole, valid_fields)
+
+    def _report_from_crops(self, whole, cand, merged, src, manual_rotation):
+        """Report for a reading made on card crops; boxes are mapped back onto the uploaded image."""
+        report = {k: v for k, v in whole.items() if k not in ("verification", "locator")}
+        report["image"] = dict(whole["image"], processed_width=src.shape[1], processed_height=src.shape[0],
+                               rotation_applied=0, bbox_reference="all bounding boxes refer to the uploaded image "
+                               "(after manual rotation); fields were read from the located card crop(s)")
+        doc_type = merged["doc_type"]
+        views = cand["views"]
+        best_doc = max((v["report"]["document"] for v in views),
+                       key=lambda d: (d["type"] == (doc_type or "none"),
+                                      (d["evidence"].get(d["type"]) or {}).get("points", 0)))
+        report["document"] = dict(best_doc, type=doc_type or "none", label=DOC_LABELS[doc_type or "none"],
+                                  confidence=merged["doc_conf"], bbox=None, card_box_reliable=False,
+                                  detected_from=best_doc.get("detected_from"))
+        # Detections: the located cards plus field boxes mapped back (only when the crop was not rotated).
+        detections, did = [], 0
+        for v in views:
+            b = v["box"]
+            detections.append({"id": did, "class": f"card: {b['class']}", "field": None,
+                               "confidence": b["confidence"], "bbox": b["bbox"], "bbox_format": "xyxy (pixels)",
+                               "kind": "card", "used": True, "source": "card locator"})
+            did += 1
+            o = v["report"]["orientation"]
+            mappable = not o["rotation"] and not o["perspective_corrected"] and abs(o["deskew_angle"]) < 0.5
+            if not mappable:
+                continue
+            ox, oy = v["meta"]["offset"]
+            s = v["meta"]["scale"]
+            for d in v["report"]["detections"]:
+                if d["kind"] == "card":
+                    continue
+                bx = [round(d["bbox"][0] / s + ox, 1), round(d["bbox"][1] / s + oy, 1),
+                      round(d["bbox"][2] / s + ox, 1), round(d["bbox"][3] / s + oy, 1)]
+                detections.append(dict(d, id=did, bbox=bx, source=f"card {v['id'] + 1} crop"))
+                did += 1
+        report["detections"] = detections
+        extracted = {}
+        for f, e in merged["extracted"].items():
+            extracted[f] = {k: v for k, v in e.items() if k not in ("extra", "bbox", "detection_id", "view")}
+            extracted[f]["source"] = f"{e['source']} on {e.get('view') or 'card crop'}"
+        report["extracted_fields"] = extracted
+        warnings = [w for w in whole["warnings"] if not w.startswith(("Orientation auto-fixed",
+                                                                        "Card orientation is uncertain"))]
+        warnings.insert(0, f"Card locator: readings combined from {cand['name']}; each field uses its clearest "
+                           "reading (see extracted_fields source).")
+        if any(v["meta"]["low_res"] for v in views):
+            warnings.append("A located card is small in the image (under "
+                            f"{CROP_LOW_RES_WIDTH} px wide): its fields can match but cannot prove a mismatch. "
+                            "Upload a sharper image or the original PDF for a full check.")
+        report["warnings"] = warnings
+        if merged["verification"] is not None:
+            report["verification"] = merged["verification"]
+        return report
+
+    def _process_view(self, img, form, expected_doc_type, auto_orient, manual_rotation, text_lines=None,
+                      low_res=False):
+        """Read one image (the whole upload or one located card crop). Returns (report, image_used, internal)."""
         t0 = datetime.now()
         if manual_rotation:
             img = self._rot90(img, int(manual_rotation) % 360)
@@ -1708,6 +2000,8 @@ class IDCardVerifier:
                                     best_entry["confidence"], "bbox": best_entry["bbox"],
                                 "detection_id": best_entry["id"], "extra": ocr["extra"],
                                 "source": f"'{best_entry['class']}' box"}
+            if low_res:
+                extracted[field]["low_res"] = True
 
         # 3. The ID number may be printed several times (e-Aadhaar letter): if the user's number is not
         #    what the box gave, look at the whole page before calling it a mismatch.
@@ -1757,17 +2051,19 @@ class IDCardVerifier:
             "extracted_fields": {f: {k: v for k, v in e.items() if k != "extra"} for f, e in extracted.items()},
             "warnings": warnings,
         }
+        context = {"doc_id_verified": bool(doc_type and evidence[doc_type]["id_number"]),
+                   # some real evidence, but not enough to confirm (e.g. "DRIVING LICENCE" printed, no number)
+                   "suspected": [t for t, e in evidence.items() if e["strong"] and not e["qualifies"]],
+                   "doc_confidence": doc_conf, "orientation_uncertain": orient["uncertain"],
+                   "quality_warnings": quality["warnings"], "page_ids": page_ids}
         if form is None and expected_doc_type == "none":
             form = {}  # nothing to compare; still give a decision (NOT_ID_CARD or NEEDS_REVIEW)
         if form is not None:
-            context = {"doc_id_verified": bool(doc_type and evidence[doc_type]["id_number"]),
-                       # some real evidence, but not enough to confirm (e.g. "DRIVING LICENCE" printed, no number)
-                       "suspected": [t for t, e in evidence.items() if e["strong"] and not e["qualifies"]],
-                       "doc_confidence": doc_conf, "orientation_uncertain": orient["uncertain"],
-                       "quality_warnings": quality["warnings"], "page_ids": page_ids}
             report["verification"] = self.verify(form, extracted, doc_type, expected_doc_type, context)
         report["processing_time_sec"] = (datetime.now() - t0).total_seconds()
-        return to_native(report), img_used
+        internal = {"doc_type": doc_type, "doc_conf": doc_conf, "evidence": evidence, "extracted": extracted,
+                    "context": context, "page_ids": page_ids}
+        return to_native(report), img_used, internal
 
     @staticmethod
     def _evidence_text(ev):
@@ -1855,6 +2151,10 @@ class IDCardVerifier:
                                                  len(e["corrections"]) >= 3):
                         status, note = "LOW_CONFIDENCE", (note + "; " if note else "") + \
                             "OCR text is unclear, needs manual review"
+                    elif status == "MISMATCH" and e.get("low_res"):
+                        # read from a small located card (e.g. the cut-out card on a low-resolution letter photo)
+                        status, note = "LOW_CONFIDENCE", (note + "; " if note else "") + \
+                            "read from a small card crop; a mismatch there is not proof, needs manual review"
                     row.update(status=status, similarity=sim, note=note)
             # ID number printed more than once (e-Aadhaar letter): if the only valid number on the whole
             # page is the user's, it matches even when the chosen box was misread or missing.
@@ -1991,7 +2291,7 @@ class IDCardVerifier:
 def main(argv=None):
     p = argparse.ArgumentParser(description="Verify an Indian ID card image against form data.")
     p.add_argument("--image", required=True, help="card image (jpg/png/...) or PDF")
-    p.add_argument("--pdf-password", help="password of an encrypted PDF (e-Aadhaar: e.g. RAJD2004)")
+    p.add_argument("--pdf-password", help="password of an encrypted PDF (e-Aadhaar: e.g. ASHA1990)")
     p.add_argument("--page", type=int, help="PDF page to check (default: best of the first pages)")
     p.add_argument("--form", help="JSON string with the form values")
     p.add_argument("--form-file", help="JSON file with the form values")
@@ -2000,6 +2300,7 @@ def main(argv=None):
     p.add_argument("--weights", default=BEST_MODEL_PATH)
     p.add_argument("--conf", type=float, default=0.35)
     p.add_argument("--cpu", action="store_true")
+    p.add_argument("--no-locator", action="store_true", help="do not crop located cards (whole image only)")
     p.add_argument("--no-auto-orient", action="store_true", help="disable perspective/deskew/rotation fixes")
     p.add_argument("--rotate", type=int, default=0, choices=[0, 90, 180, 270],
                    help="rotate the image clockwise before processing")
@@ -2014,7 +2315,7 @@ def main(argv=None):
     elif a.form:
         form = json.loads(a.form)
 
-    v = IDCardVerifier(a.weights, conf=a.conf, gpu=False if a.cpu else None)
+    v = IDCardVerifier(a.weights, conf=a.conf, gpu=False if a.cpu else None, use_locator=not a.no_locator)
     try:
         report, img_used = v.process(a.image, form, a.doc_type, auto_orient=not a.no_auto_orient,
                                      manual_rotation=a.rotate, pdf_password=a.pdf_password, pdf_page=a.page)
