@@ -5,3 +5,5 @@ venv-gpu/
 
 # Ignore the entire Data folder
 Data/
+# Secrets (API keys)
+.env

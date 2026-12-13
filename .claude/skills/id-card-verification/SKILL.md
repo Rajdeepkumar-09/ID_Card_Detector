@@ -34,7 +34,7 @@ and reports whether they match. `app.py` is only a UI on top of it (see the `id-
 # random / other card: no form, decision NOT_ID_CARD or NEEDS_REVIEW
 .\venv-gpu\python.exe verification.py --image card.jpg --doc-type none
 # PDF (e-Aadhaar is encrypted: first 4 letters of name in CAPS + birth year), optional page
-.\venv-gpu\python.exe verification.py --image eaadhaar.pdf --pdf-password RAJD2004 --doc-type aadhaar --form-file form.json --page 1
+.\venv-gpu\python.exe verification.py --image eaadhaar.pdf --pdf-password ASHA1990 --doc-type aadhaar --form-file form.json --page 1
 ```
 
 From Python:
@@ -189,6 +189,29 @@ There is no test suite in the repo. Write throwaway scripts outside it and check
 7. **PDF:** build test PDFs outside the repo (`pip install --target <scratch>/pylib reportlab pypdf`): scanned single page, image + text layer, encrypted (pypdf default RC4; AES needs `cryptography`), multi-page (random / blank / PAN), broken file, page out of range. A scanned PDF must give the same result as the JPG.
 
 Run scripts with `PYTHONIOENCODING=utf-8` so card text prints on Windows. Speed is about 0.8–1.4 s per image on the GPU (orientation search is most of it).
+
+## Card locator (phase 5, `_process_image` → `_process_view`)
+
+- `LOCATOR_MODEL_PATH` = `runs/detect/Card_Locator/locator_v8n-2/weights/best.pt` (YOLOv8n, classes
+  `LOCATOR_CLASSES`: aadhaar_front, aadhaar_back, pan_card, dl_card, other_card). Missing file or
+  `use_locator=False` / CLI `--no-locator` → pipeline exactly as before.
+- `_process_image` always reads the whole image first (`_process_view`, the old pipeline). Then
+  `locate_cards` (conf ≥ `LOCATOR_CONF` 0.5, ≤ `LOCATOR_MAX_BOXES` 4). Skipped when no card is found or a
+  card covers > `LOCATOR_SKIP_AREA` 80% (tight card photo: 56 of the 82 test images).
+- Each card: `_crop_card` pads 5%, crops from full resolution (digital PDF: `render_pdf_region`
+  re-renders it ~`PDF_CROP_WIDTH` 1200 px; `load_pdf_pages` keeps `trim_offset` + `scale` for this),
+  upscales to `CROP_MIN_WIDTH` 800. Crops narrower than `CROP_LOW_RES_WIDTH` 600 mark their fields
+  `low_res`: in `verify` a MISMATCH from such a field becomes LOW_CONFIDENCE.
+- `_merge_members`: one candidate = whole image + all located cards (only split per card when two
+  different credible ID numbers are seen = two people). Per field: valid beats invalid, then the whole
+  image wins, then OCR confidence, so crops only fill fields the whole image missed. Fields not in
+  `DOC_FIELDS[type]` are dropped. A crop may change the document type only with a credible ID number
+  (valid, ≤2 corrections, conf ≥0.4). Never pick "the view that verifies".
+- When a crop field is used, `_report_from_crops` maps field boxes back onto the upload (only for crop
+  views that were not rotated/warped) and adds the locator boxes. `report["locator"]` has `enabled`,
+  `used`, `boxes`, `skipped`, `views`, `candidates`, `chosen`.
+- Baseline with locator: 82-image batch identical to locator off (doc types and every valid field);
+  ~+0.3 s/image. Letters: letter 1 VERIFIED (number, DOB, gender), letter 2 VERIFIED with name.
 
 ## Known limits
 

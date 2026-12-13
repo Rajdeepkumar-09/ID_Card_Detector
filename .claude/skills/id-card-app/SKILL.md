@@ -92,3 +92,16 @@ red = mismatch / invalid, grey = rejected box, dark blue = card box, purple = gr
 4. File upload (images and PDFs, incl. the password box and page picker) and the drawn boxes can only be checked in a real browser.
 5. Text that mentions thresholds must read them from `verification.py` (e.g. `MIN_DOC_POINTS`,
    `report["document"]["min_points_required"]`), not hard-code numbers.
+
+## Card locator in the app (phase 6)
+
+- Sidebar toggle **Read located cards separately** (`use_locator`, on by default, disabled when
+  `LOCATOR_MODEL_PATH` is missing). `load_verifier(conf, use_locator)` caches one verifier per setting.
+- The "Card locator:" warning is shown as an info banner. The **Card locator** expander shows why it was
+  skipped (no card / one card fills > `LOCATOR_SKIP_AREA`), or a table of the located cards (class,
+  confidence, size in image, size read at, image crop or PDF re-render, low-res flag, type read) and
+  which readings the result was built from. Texts read thresholds from `verification.py` constants.
+- Locator boxes appear in the annotated image and the detections table as `card: <class>` (kind card);
+  field boxes from unrotated crops are mapped back onto the upload.
+- Test headless with `streamlit.testing.v1.AppTest`: set `at.session_state["result"]` to a real
+  `process()` report + image and `at.run()`; check `at.exception` is empty.
