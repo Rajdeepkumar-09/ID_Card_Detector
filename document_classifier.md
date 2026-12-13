@@ -97,7 +97,7 @@ From `Data/Unified_Dataset_2_3_v2/unified_data.yaml`:
 ### The 5 card-locator classes
 
 `LOCATOR_CLASSES` (`verification.py:61`): `aadhaar_front`, `aadhaar_back`, `pan_card`, `dl_card`, `other_card`.
-The design notes in `fix_letter.md` say the locator class is "not the document type". In the current code it
+The design notes (local `fix_letter.md`, not in git) say the locator class is "not the document type". In the current code it
 is not scored at all: its boxes are only used to crop cards (see section 11).
 
 ---
@@ -1196,8 +1196,8 @@ Run scripts with `PYTHONIOENCODING=utf-8` so card text prints properly on Window
 - **Best input.** The original e-Aadhaar PDF, or a sharp photo where the card is at least ~600 px
   wide, reads far better than a phone photo of a printed letter (the cut-out cards there are only
   ~340 px wide, so names come out with one-letter errors).
-- **Where the plan and data live.** `fix_letter.md` (why and how the card locator was built, results
-  per phase), `locator_dataset.md` (every data source, labelling method, splits and training
+- **Where the plan and data live.** The local notes `fix_letter.md` (why and how the card locator was
+  built, results per phase) and `locator_dataset.md` (every data source, labelling method, splits and training
   results), and the three notebooks `card_locator_dataset.ipynb`, `card_locator_letters.ipynb`,
   `card_locator_train.ipynb`.
 - **Possible next steps.** Read name / DOB straight from the text layer of a real (vector)

@@ -8,3 +8,7 @@ outputs/
 .local-integration-backup/
 .env
 .env.*
+
+# Local planning notes (kept on disk, not in git)
+fix_letter.md
+locator_dataset.md
