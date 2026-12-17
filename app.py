@@ -12,10 +12,11 @@ import pandas as pd
 import streamlit as st
 
 from verification import (
-    BEST_MODEL_PATH, BLOOD_GROUPS, CROP_LOW_RES_WIDTH, DOC_LABELS, FIELD_LABELS, FORM_FIELDS, INDIAN_STATES,
-    LOCATOR_CONF, LOCATOR_MODEL_PATH, LOCATOR_SKIP_AREA, MAX_PDF_PAGES, MIN_DOC_POINTS, VEHICLE_CLASSES,
-    IDCardVerifier, PdfPasswordError, is_pdf, load_pdf_pages,
+    BLOOD_GROUPS, CROP_LOW_RES_WIDTH, DOC_LABELS, FIELD_LABELS, FORM_FIELDS, INDIAN_STATES,
+    LOCATOR_CONF, LOCATOR_MODEL_PATH, MAX_PDF_PAGES, MIN_DOC_POINTS, VEHICLE_CLASSES,
+    PdfPasswordError, is_pdf, load_pdf_pages,
 )
+from verification_2 import DEFAULT_FIELD_MODEL, FIELD_MODELS, LOCATOR_POINTS, IDCardVerifier
 
 st.set_page_config(page_title="ID card verification", page_icon=":material/badge:", layout="wide")
 
@@ -44,7 +45,7 @@ MAX_CHARS = {"aadhaar_number": 14, "vid": 19, "pan_number": 10, "dl_number": 18,
 
 @st.cache_resource(show_spinner="Loading YOLOv8 model and EasyOCR...")
 def load_verifier(conf: float, use_locator: bool) -> IDCardVerifier:
-    return IDCardVerifier(BEST_MODEL_PATH, conf=conf, use_locator=use_locator)
+    return IDCardVerifier(conf=conf, use_locator=use_locator)
 
 
 @st.cache_data(show_spinner="Opening PDF...", max_entries=4)
@@ -86,14 +87,14 @@ with st.sidebar:
     locator_available = os.path.exists(LOCATOR_MODEL_PATH)
     use_locator = st.toggle("Read located cards separately", value=locator_available,
                             disabled=not locator_available,
-                            help="The card locator finds each card in the image (e.g. the two cut-out cards on "
-                                 "an e-Aadhaar letter), crops it at full resolution and reads it on its own. "
-                                 "The whole image is still read; crops only fill fields it missed. Skipped "
-                                 f"when one card fills more than {LOCATOR_SKIP_AREA:.0%} of the image.")
+                            help="The card locator runs first: it finds each card in the image (e.g. the two "
+                                 "cut-out cards on an e-Aadhaar letter), crops it at full resolution and the "
+                                 "field model reads each card on its own. With no card found, or one card "
+                                 "filling the image, the whole image is read.")
     if not locator_available:
         st.caption("Card locator weights not found, so only the whole image is read.")
-    st.caption("Model: `multi_class_final_small/weights/best.pt` (YOLOv8s, mAP50-95 0.763). "
-               "Card locator: `locator_v8n-2` (YOLOv8n). OCR: EasyOCR (English).")
+    st.caption(f"Field model: `{os.path.relpath(FIELD_MODELS[DEFAULT_FIELD_MODEL], os.path.dirname(os.path.abspath(__file__)))}` "
+               f"({DEFAULT_FIELD_MODEL}). Card locator: `locator_v8n-2` (YOLOv8n). OCR: EasyOCR (English).")
     with st.expander("Field rules"):
         st.markdown(
             "- **Name / father name**: letters A-Z / a-z and single spaces only, at least 2 letters\n"
@@ -232,9 +233,9 @@ with st.container(horizontal=True):
 with st.expander("Why this document type?", icon=":material/help:"):
     d = report["document"]
     st.caption(f"Points: valid ID number +3, keyword printed on the card +2, each other field whose text "
-               f"passes its rule +1, card-box class agrees +1 (fields that fail their rule count 0). A type needs at least "
+               f"passes its rule +1, card locator agrees +{LOCATOR_POINTS} (fields that fail their rule count 0). A type needs at least "
                f"{d['min_points_required']} points including a valid ID number or a keyword; otherwise the "
-               "image is None / other card. The card-box class alone can never decide.")
+               "image is None / other card. The card locator alone can never decide.")
     st.dataframe(pd.DataFrame([
         {"Document": e["label"], "Points": e["points"], "Qualifies": e["qualifies"],
          "Valid ID number": (f"{e['id_number']['value']} ({e['id_number']['source']})"
@@ -242,7 +243,7 @@ with st.expander("Why this document type?", icon=":material/help:"):
          "Keywords on card": ", ".join(e["keywords"]) or "-",
          "Fields passing rules": ", ".join(e["valid_fields"]) or "-",
          "Fields failing rules (ignored)": ", ".join(e["failed_fields"]) or "-",
-         "Card box agrees": e["card_box"]}
+         "Card locator agrees": e.get("locator", e.get("card_box", False))}
         for e in d["evidence"].values()]), hide_index=True, alt="Evidence found for each document type")
     pt = d["page_text"]
     if pt.get("ran"):
@@ -251,7 +252,7 @@ with st.expander("Why this document type?", icon=":material/help:"):
                       if pt["other_documents"] else ""))
     else:
         st.caption("Whole-page OCR was skipped: the field boxes alone were conclusive.")
-    if d["card_box_classes"]:
+    if d.get("card_box_classes"):
         st.caption("Card-box classes predicted by the model (ignored for the type): " + ", ".join(
             f"{c['class']} {c['confidence']:.2f}" for c in d["card_box_classes"]))
 
@@ -262,10 +263,17 @@ if loc.get("enabled"):
         if loc.get("skipped"):
             st.caption(f"Not used: {loc['skipped']}. Only the whole image was read.")
         else:
-            st.caption(f"Cards found at confidence ≥ {LOCATOR_CONF}. Each card was cropped and read on its own; "
-                       "per field the whole-image reading is kept when it is valid, and crops fill the rest. "
+            st.caption(f"Cards found at confidence ≥ {LOCATOR_CONF}. Read from: {loc.get('used', '-')}. Each card "
+                       "is read on its own; Aadhaar front and back are merged. "
                        f"Cards under {CROP_LOW_RES_WIDTH} px wide can confirm a match but not prove a mismatch.")
-        if loc.get("views"):
+        if report.get("cards"):
+            st.dataframe(pd.DataFrame([
+                {"Card": c["card"], "Locator class": (c["locator_class"] or "-").replace("_", " "),
+                 "Confidence": c["locator_confidence"], "Read from": c["view"],
+                 "Read as": c["type"] or "None / other card"}
+                for c in report["cards"]]), hide_index=True, alt="Cards found by the card locator",
+                column_config={"Confidence": st.column_config.NumberColumn(format="%.2f")})
+        elif loc.get("views"):
             st.dataframe(pd.DataFrame([
                 {"Card": v["card"], "Class": v["class"].replace("_", " "), "Confidence": v["confidence"],
                  "Size in image (px)": "×".join(map(str, v["crop_size_px"])),

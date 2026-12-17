@@ -8,10 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2
 COPY requirements-inference.lock ./
 RUN python -m pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cu128 -r requirements-inference.lock && \
     python -m pip check
-COPY verification.py batch_inference.py extract.py ./
+COPY verification.py verification_2.py batch_inference.py extract.py ./
 COPY runs/detect/ID_Card_Detection/multi_class_final_small/weights/best.pt ./runs/detect/ID_Card_Detection/multi_class_final_small/weights/best.pt
 COPY runs/detect/Card_Locator/locator_v8n-2/weights/best.pt ./runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
-COPY runs/detect/Card_Locator/locator_v8n-2/weights/best.pt ./runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
-COPY runs/detect/Card_Locator/locator_v8n-2/weights/best.pt ./runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
+COPY runs/detect/ID_Card_Detection_v3/multi_class_v3/weights/best.pt ./runs/detect/ID_Card_Detection_v3/multi_class_v3/weights/best.pt
 ENV TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor TRITON_CACHE_DIR=/cache/triton
 ENTRYPOINT ["python", "batch_inference.py"]
