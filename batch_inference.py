@@ -22,7 +22,7 @@ def init_worker(cpu_threads, model_path, options):
         os.environ[name] = str(cpu_threads)
     import cv2
     import torch
-    from verification import BEST_MODEL_PATH, IDCardVerifier
+    from verification_2 import IDCardVerifier
 
     cv2.setNumThreads(cpu_threads)
     torch.set_num_threads(cpu_threads)
@@ -35,7 +35,7 @@ def init_worker(cpu_threads, model_path, options):
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / '.idcard-init.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        VERIFIER = IDCardVerifier(model_path=model_path or BEST_MODEL_PATH, gpu=True)
+        VERIFIER = IDCardVerifier(model_path=model_path, gpu=True)
     OPTIONS = options
 
 

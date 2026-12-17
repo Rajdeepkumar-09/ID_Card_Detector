@@ -17,7 +17,7 @@ def extract(image_path):
         subprocess.run(
             [
                 sys.executable,
-                str(BASE_DIR / "verification.py"),
+                str(BASE_DIR / "verification_2.py"),
                 "--image", str(image_path),
                 "--out", str(report_path)
             ],

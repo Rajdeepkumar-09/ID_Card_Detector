@@ -2,6 +2,7 @@
 !Dockerfile
 !requirements-inference.lock
 !verification.py
+!verification_2.py
 !batch_inference.py
 !extract.py
 !runs/
@@ -14,11 +15,7 @@
 !runs/detect/Card_Locator/locator_v8n-2/
 !runs/detect/Card_Locator/locator_v8n-2/weights/
 !runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
-!runs/detect/Card_Locator/
-!runs/detect/Card_Locator/locator_v8n-2/
-!runs/detect/Card_Locator/locator_v8n-2/weights/
-!runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
-!runs/detect/Card_Locator/
-!runs/detect/Card_Locator/locator_v8n-2/
-!runs/detect/Card_Locator/locator_v8n-2/weights/
-!runs/detect/Card_Locator/locator_v8n-2/weights/best.pt
+!runs/detect/ID_Card_Detection_v3/
+!runs/detect/ID_Card_Detection_v3/multi_class_v3/
+!runs/detect/ID_Card_Detection_v3/multi_class_v3/weights/
+!runs/detect/ID_Card_Detection_v3/multi_class_v3/weights/best.pt
